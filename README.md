@@ -45,3 +45,6 @@ https://github.com/Iiridayn/gw2-linux-multibox-launcher/
     *   **Add Account:** Click "Add Account" to name a new instance.
     *   **Configure:** Select the account and click "Configure" to launch the game in exclusive mode. Log in, check "Remember Password" and "Auto-play", set graphics to "Windowed", and close the game.
     *   **Launch:** Select multiple accounts and click "Run".
+
+## Notes
+I have only tested this on Bazzite.
