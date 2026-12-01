@@ -204,7 +204,16 @@ click, not a synthetic event, not Enter). It saves your pointer
 position first and restores it after. Before clicking it raises the
 window (requested once, then polled for effect — a refused raise is
 never re-issued in a tight loop, since that re-rings the desktop's
-attention bell), and checks it is active. A click is verified by the
+attention bell), and checks it is active. Immediately before the
+click it also checks the window stacking order at the exact point
+it is about to click: if another window covers the LOG IN button,
+it does not click — it waits and retries from fresh geometry.
+Minimized windows and windows on another desktop cannot cover the
+point, and if the stacking list cannot be read the click proceeds
+as before. One honest limit: native Wayland windows do not appear
+in X11's stacking list, so a Wayland window covering the button
+cannot be detected this way; the raise and the retry still bound
+that case. A click is verified by the
 window leaving the 1120x976 login size within 15 s (the game leaves
 the fixed-size login window for the game window); a window still at
 the login size after that is retried from fresh geometry — at most
@@ -216,7 +225,8 @@ not burn the deadline. If the login does not complete within that
 window it gives up for that launch and logs why — the account just
 waits at the login screen, as it does today. A missed click is
 benign; a wrong click is never attempted: the size gate, the active
-check, and the fresh-geometry re-read all have to pass first. Every
+check, the fresh-geometry re-read, and the stacking check all have
+to pass first. Every
 click attempt logs the window geometry the coordinates were derived
 from, so the log can check the math.
 

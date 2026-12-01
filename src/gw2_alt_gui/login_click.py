@@ -45,6 +45,16 @@ Safety invariants — a click is never a guess:
 * The window must be active first (see _ensure_active), and the
   geometry is re-read immediately before the click: if it moved
   since the check, no click happens from stale coordinates.
+* The click point must be visible: immediately before the click,
+  the stacking order is checked (see _find_coverer) and no click
+  happens when another window covers the LOG IN button. A covered
+  window keeps its geometry, so neither the activation nor the
+  movement check can see occlusion — and a real pointer click lands
+  on whatever is topmost at those coordinates. A covered point is
+  a "not yet", not a failure: the next attempt re-raises and
+  re-checks. The check fails open (an unreadable stacking list
+  means the click proceeds as before), and it cannot see native
+  Wayland windows — see below.
 * One click per launch attempt, inside a 120 s window counted from
   when the game window first becomes active (activation refused
   while the user is busy does not burn the deadline). A click that
@@ -69,7 +79,18 @@ Safety invariants — a click is never a guess:
   never becomes active is never clicked into blind.
 * The pointer position is saved before the click and restored after.
 * Everything is behind GW2_AUTO_CLICK_LOGIN (default off).
+
+Wayland limit, stated plainly: the stacking check reads X11's
+_NET_CLIENT_LIST_STACKING, which only lists X11 windows. The game
+runs under XWayland, so it is in that list — but a native Wayland
+window covering the login button is not, and this check cannot see
+it. The raise in _ensure_active still brings the game window above
+it in the compositor's stacking, and a click that lands on the
+wrong window is still caught by the size verification and retried,
+bounded at 3 clicks — so the Wayland case is bounded, not silent.
+On a pure X11 desktop the check is complete.
 """
+import re
 import shutil
 import time
 
@@ -224,6 +245,142 @@ def _geom_summary(geom):
             f"+{geom['x']}+{geom['y']}")
 
 
+# _NET_WM_DESKTOP value meaning "on all desktops" (EWMH): a sticky
+# window is visible on every desktop, so it can cover the click
+# point no matter which desktop is current.
+STICKY_DESKTOP = 0xFFFFFFFF
+
+
+def _stacking_order():
+    """Window ids bottom-to-top from the root window's
+    _NET_CLIENT_LIST_STACKING (EWMH), or None when the list cannot
+    be read. None means "check unavailable" — the caller fails open
+    and clicks anyway (see _find_coverer). xprop prints the list as
+    `_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x..., 0x...`,
+    wrapped across lines when long, so the ids are picked out by
+    regex rather than by splitting on commas. A missing property
+    ("not found") has no "window id #" marker and also yields None.
+    """
+    try:
+        out = check_output_cmd(["xprop", "-root",
+                                "_NET_CLIENT_LIST_STACKING"], text=True)
+    except Exception:
+        return None
+    marker = "window id #"
+    if marker not in out:
+        return None
+    return [int(token, 16)
+            for token in re.findall(r"0x[0-9a-fA-F]+",
+                                    out.split(marker, 1)[1])]
+
+
+def _current_desktop():
+    """Index of the current virtual desktop, or None when unreadable
+    (the desktop filter is then skipped — fail open)."""
+    try:
+        out = check_output_cmd(["xprop", "-root", "_NET_CURRENT_DESKTOP"],
+                               text=True)
+    except Exception:
+        return None
+    for line in out.splitlines():
+        if "_NET_CURRENT_DESKTOP" in line and "=" in line:
+            try:
+                return int(line.split("=", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _window_visibility(wid):
+    """(hidden, desktop) for a window: hidden True when
+    _NET_WM_STATE_HIDDEN is set (minimized/iconified, EWMH);
+    desktop is its _NET_WM_DESKTOP, or None when unreadable. Fail
+    open on any error: (False, None) — a window whose state cannot
+    be read is treated as visible on this desktop, so the check
+    never blocks a click on a guess about state it could not read.
+    """
+    try:
+        out = check_output_cmd(["xprop", "-id", str(wid),
+                                "_NET_WM_STATE", "_NET_WM_DESKTOP"],
+                               text=True)
+    except Exception:
+        return False, None
+    hidden = "_NET_WM_STATE_HIDDEN" in out
+    desktop = None
+    for line in out.splitlines():
+        if "_NET_WM_DESKTOP" in line and "=" in line:
+            try:
+                desktop = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                desktop = None
+    return hidden, desktop
+
+
+def _window_name(wid):
+    """Window title, or "" when it cannot be read (the caller falls
+    back to the window id)."""
+    try:
+        return check_output_cmd(["xdotool", "getwindowname", str(wid)],
+                                text=True).strip()
+    except Exception:
+        return ""
+
+
+def _point_in_geom(x, y, geom):
+    return (geom["x"] <= x < geom["x"] + geom["width"]
+            and geom["y"] <= y < geom["y"] + geom["height"])
+
+
+def _find_coverer(wid, sx, sy):
+    """(wid, name) of the topmost window above `wid` covering the
+    point (sx, sy), or None when nothing covers it — including when
+    the stacking list cannot be read at all.
+
+    The walk is top-down from _NET_CLIENT_LIST_STACKING (EWMH,
+    bottom-to-top): only windows above the game window can cover
+    the point, and the first one found is the topmost coverer, so
+    the walk stops there. A window counts only when it is visible
+    and on the current desktop: minimized windows
+    (_NET_WM_STATE_HIDDEN) and windows on another virtual desktop
+    cannot cover the point. Sticky windows (_NET_WM_DESKTOP
+    0xFFFFFFFF, on all desktops) do count. Native Wayland windows
+    do not appear in this X11 list at all — see the module
+    docstring — so a Wayland window covering the point cannot be
+    detected here; the raise + retry + size verification still
+    bound that case.
+
+    Fail open, by design: an unreadable stacking list, a game
+    window absent from it, or an unreadable per-window state all
+    mean "no coverer found" and the click proceeds, exactly as
+    before this check existed. Nothing is logged on the fail-open
+    path. The check is cheap: only windows above the game window
+    are inspected, and only a window whose rectangle actually
+    contains the point costs a state/desktop read.
+    """
+    try:
+        game_wid = int(wid)
+    except (TypeError, ValueError):
+        return None
+    stack = _stacking_order()
+    if not stack or game_wid not in stack:
+        return None
+    current = _current_desktop()
+    for other in reversed(stack):
+        if other == game_wid:
+            break
+        geom = _window_geometry(other)
+        if geom is None or not _point_in_geom(sx, sy, geom):
+            continue
+        hidden, desktop = _window_visibility(other)
+        if hidden:
+            continue
+        if (current is not None and desktop is not None
+                and desktop != current and desktop != STICKY_DESKTOP):
+            continue
+        return other, _window_name(other)
+    return None
+
+
 def _verify_left_login_size(wid, clicked_mono):
     """Poll the window size until it leaves the 1120x976 login size
     or CLICK_VERIFY_TIMEOUT_SECS pass since the click. Returns
@@ -250,7 +407,8 @@ def attempt_login_click(wid, state=None):
     rate-limiting and deadline anchoring are then skipped).
     Returns (clicked, confirmed, reason):
     * (False, False, reason) — no click happened (not active, not
-      the login size, window moved, ...). The caller retries later.
+      the login size, window moved, LOG IN button covered, ...). The
+      caller retries later.
     * (True, True, reason) — clicked and the window left the login
       size after the settle: done.
     * (True, False, reason) — clicked but the window is still the
@@ -268,7 +426,11 @@ def attempt_login_click(wid, state=None):
     before the click and refuse to click if the window moved (the
     click coordinates are window origin + the fractional offset
     applied to the live size, so a stale origin lands the click
-    somewhere else entirely). Click with real XTEST input (mousemove --sync + click, not a synthetic window
+    somewhere else entirely). Then check the stacking order at the
+    exact point that will be clicked (see _find_coverer): a real
+    pointer click lands on whatever is topmost there, and a covered
+    window keeps its geometry, so neither the activation nor the
+    movement check can see occlusion. Click with real XTEST input (mousemove --sync + click, not a synthetic window
     event, not Enter), restore the pointer, then verify by polling
     the window size: it should leave 1120x976 (login accepted, the
     game takes over). The reason names the window geometry the click
@@ -309,6 +471,21 @@ def attempt_login_click(wid, state=None):
                 f"-> {_geom_summary(fresh)}); will retry")
         geom = fresh
         sx, sy = click_point(geom)
+        # Stacking check, immediately before the click and on the
+        # exact point that will be clicked: a real pointer click
+        # lands on whatever is topmost at those coordinates. A
+        # covered point is a "not yet" — no click, and no second
+        # activation (that would bypass _ensure_active's 30 s rate
+        # limit and re-ring the attention bell); the next attempt
+        # re-raises and re-checks. A fail-open check (see
+        # _find_coverer) returns None here and the click proceeds.
+        coverer = _find_coverer(wid, sx, sy)
+        if coverer is not None:
+            cover_wid, cover_name = coverer
+            who = (f"{cover_name!r} (window {cover_wid})"
+                   if cover_name else f"window {cover_wid}")
+            return False, False, (
+                f"LOG IN button covered by {who}; will retry")
         run_cmd(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
                 check=False)
         run_cmd(["xdotool", "click", "1"], check=False)
