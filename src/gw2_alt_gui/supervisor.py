@@ -12,6 +12,7 @@ import time
 from .constants import DEBUG
 from .launcher import GW2Launcher
 from .login_click import (
+    LOGIN_CLICK_MIN_INTERVAL_SECS,
     LOGIN_CLICK_TIMEOUT_SECS,
     LoginClickState,
     auto_click_config,
@@ -306,7 +307,10 @@ def supervisor_main(name, config_data):
                             sup_log(f"Found game window {win_id} for {name}.")
                             if auto_click_ok:
                                 login_click_state = LoginClickState(
-                                    time.monotonic() + LOGIN_CLICK_TIMEOUT_SECS)
+                                    time.monotonic() + LOGIN_CLICK_TIMEOUT_SECS,
+                                    retry_interval_secs=getattr(
+                                        launcher, "login_click_retry_secs",
+                                        LOGIN_CLICK_MIN_INTERVAL_SECS))
                         pid_file.write_text(game_pid)
 
                         # Rename Window

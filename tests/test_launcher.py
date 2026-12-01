@@ -25,3 +25,15 @@ def test_launch_delay_default_and_clamp():
     assert GW2Launcher(_config()).launch_delay == 5.0
     assert GW2Launcher(_config(GW2_LAUNCH_DELAY=-3)).launch_delay == 0.0
     assert GW2Launcher(_config(GW2_LAUNCH_DELAY="bogus")).launch_delay == 5.0
+
+
+def test_login_click_retry_secs_from_config():
+    assert GW2Launcher(_config()).login_click_retry_secs == 10
+    assert GW2Launcher(
+        _config(GW2_LOGIN_CLICK_RETRY_SECS=5)).login_click_retry_secs == 5
+    assert GW2Launcher(
+        _config(GW2_LOGIN_CLICK_RETRY_SECS="bogus")).login_click_retry_secs == 10
+    assert GW2Launcher(
+        _config(GW2_LOGIN_CLICK_RETRY_SECS=0)).login_click_retry_secs == 10
+    assert GW2Launcher(
+        _config(GW2_LOGIN_CLICK_RETRY_SECS=-3)).login_click_retry_secs == 10
