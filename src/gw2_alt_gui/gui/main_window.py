@@ -3,7 +3,7 @@ menu bar, status bar, log window, and the per-action handlers."""
 import os
 import threading
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStyledItemDelegate,
     QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
@@ -52,6 +53,38 @@ from ..windows import (
     perform_grid_layout,
 )
 from .dialog import SettingsDialog
+
+
+# Layout scaling (see CHANGES.md, "Layout scaling fixes"):
+# - ACTIONS_PANEL_MAX_WIDTH caps the right-side button panel so it
+#   never stretches with the window. Derived from the widest button
+#   label "Configure (first login)": ~139 px in DejaVu Sans 10pt (a
+#   wide metric; Noto Sans measures narrower) + 5 px button padding
+#   each side + ~4 px button frame + ~11 px group-box margin each
+#   side + 10 px panel margin ≈ 185 px, rounded up to 240 px for
+#   larger fonts / HiDPI rounding.
+# - TREE_COLUMN_BUFFER_PX is the breathing room ResizeToContents
+#   columns get beyond their longest text. It is applied through the
+#   item delegate's size hint, so it survives the 2-second status
+#   refresh and every content change with no widths re-applied by
+#   hand anywhere.
+ACTIONS_PANEL_MAX_WIDTH = 240
+TREE_COLUMN_BUFFER_PX = 16
+
+
+class _PaddedItemDelegate(QStyledItemDelegate):
+    """Item delegate that widens every cell's size hint by
+    TREE_COLUMN_BUFFER_PX, so ResizeToContents columns size to their
+    content *plus* breathing room instead of hugging the text. The
+    buffer lives in the size hint itself (which is what
+    ResizeToContents measures), so it holds through refreshes; the
+    header gets its own 8 px-per-side padding via stylesheet (see
+    __init__), which feeds the header's section size hint the same
+    way."""
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        return QSize(size.width() + TREE_COLUMN_BUFFER_PX, size.height())
 
 
 class GW2Window(QMainWindow):
@@ -103,7 +136,21 @@ class GW2Window(QMainWindow):
                                 lambda: self.show_log_window())
 
             # --- Splitter (List vs Actions) ---
+            # The divider is draggable: a 6 px handle (Qt's 1 px
+            # default is near-impossible to grab), stretch factors
+            # that send all extra window width to the tree, and no
+            # collapsing — so neither panel can be dragged away to
+            # nothing. The actions panel is capped (see
+            # ACTIONS_PANEL_MAX_WIDTH) so it never grows with the
+            # window; its floor is its content-derived minimum
+            # (widest button + group-box chrome, ~190 px), which is
+            # what the divider stops at on that side.
             splitter = QSplitter(Qt.Horizontal)
+            splitter.setHandleWidth(6)
+            splitter.setOpaqueResize(True)
+            splitter.setChildrenCollapsible(False)
+            splitter.setStretchFactor(0, 1)
+            splitter.setStretchFactor(1, 0)
             main_layout.addWidget(splitter)
 
             # Account List (with a hint: double-click brings a window forward)
@@ -115,9 +162,16 @@ class GW2Window(QMainWindow):
             self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
             self.tree.setRootIsDecorated(False)
             self.tree.setAlternatingRowColors(True)
+            # All three columns size to content (+ the delegate's
+            # buffer below) — none stretches, so leftover width sits
+            # empty at the tree's right edge instead of inside the
+            # Last Launched column.
+            self.tree.setItemDelegate(_PaddedItemDelegate(self.tree))
+            self.tree.header().setStyleSheet(
+                "QHeaderView::section { padding-left: 8px; padding-right: 8px; }")
             self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
             self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-            self.tree.header().setSectionResizeMode(2, QHeaderView.Stretch)
+            self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
             self.tree.itemDoubleClicked.connect(self.on_double_click)
             list_layout.addWidget(self.tree)
             hint = QLabel("Double-click an account to bring its game window forward.")
@@ -125,8 +179,11 @@ class GW2Window(QMainWindow):
             list_layout.addWidget(hint)
             splitter.addWidget(list_widget)
 
-            # Action Panel
+            # Action Panel — capped width (ACTIONS_PANEL_MAX_WIDTH):
+            # the buttons stay full panel width *within* the capped
+            # panel, so they never stretch with the window.
             actions_widget = QWidget()
+            actions_widget.setMaximumWidth(ACTIONS_PANEL_MAX_WIDTH)
             actions_layout = QVBoxLayout(actions_widget)
             actions_layout.setContentsMargins(10, 0, 0, 0)
             splitter.addWidget(actions_widget)
@@ -199,7 +256,7 @@ class GW2Window(QMainWindow):
             actions_layout.addWidget(grp_maint)
 
             actions_layout.addStretch()
-            splitter.setSizes([500, 300])
+            splitter.setSizes([800, ACTIONS_PANEL_MAX_WIDTH])
 
             try:
                 self.launcher.setup_dirs()
