@@ -1,0 +1,184 @@
+"""Theme: one palette-derived colour set and one stylesheet.
+
+Every neutral colour is mixed from the application palette, so the
+launcher follows the desktop's light or dark scheme instead of forcing
+its own. Only the accents (green / amber / blue / red) are fixed, with a
+separate shade for dark and light backgrounds.
+
+Inputs (QLineEdit, QSpinBox, QComboBox, QCheckBox) are deliberately left
+native: styling their box model through QSS makes Qt drop the native
+arrows and indicators.
+"""
+from string import Template
+
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication
+
+
+def _mix(a, b, t):
+    """Blend colour a toward b by t (0..1)."""
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+    )
+
+
+def _rgba(c, pct):
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {pct}%)"
+
+
+# Row states shown in the Status column.
+STATE_RUNNING = "running"
+STATE_QUEUED = "queued"
+STATE_MOUNTED = "mounted"
+STATE_STOPPED = "stopped"
+
+
+def state_key(status):
+    """Map account_status() text to a state key for colouring."""
+    if status.startswith("Running"):
+        return STATE_RUNNING
+    if status == "Queued":
+        return STATE_QUEUED
+    if status.startswith("Mounted"):
+        return STATE_MOUNTED
+    return STATE_STOPPED
+
+
+class Theme:
+    def __init__(self, palette=None):
+        pal = palette or QApplication.palette()
+        window = pal.color(QPalette.Window)
+        text = pal.color(QPalette.WindowText)
+        self.dark = window.lightness() < 128
+
+        self.bg = window
+        self.text = text
+        # Dark: cards sit slightly above the window; light: slightly whiter.
+        self.surface = (_mix(window, text, 0.045) if self.dark
+                        else _mix(window, QColor('white'), 0.65))
+        self.hover = _mix(window, text, 0.08)
+        self.pressed = _mix(window, text, 0.14)
+        self.border = _mix(window, text, 0.16)
+        self.border_strong = _mix(window, text, 0.30)
+        self.border_soft = _mix(window, text, 0.08)
+        self.muted = _mix(window, text, 0.60)
+        self.disabled = _mix(window, text, 0.35)
+        self.selection = pal.color(QPalette.Highlight)
+
+        if self.dark:
+            self.green, self.green_hover = QColor("#1f9d55"), QColor("#26b866")
+            self.green_dim = QColor("#1c4a33")
+            self.amber, self.blue = QColor("#e0a526"), QColor("#5aa2ff")
+            self.red = QColor("#f0605a")
+            self.link = QColor("#5aa2ff")
+            self.running = QColor("#3fb950")
+        else:
+            self.green, self.green_hover = QColor("#1a8a4a"), QColor("#16763f")
+            self.green_dim = QColor("#a9d6bc")
+            self.amber, self.blue = QColor("#b07a00"), QColor("#0b5fd6")
+            self.red = QColor("#c9302c")
+            self.link = QColor("#0b5fd6")
+            self.running = QColor("#1a7f37")
+
+    def state_color(self, state):
+        return {
+            STATE_RUNNING: self.running,
+            STATE_QUEUED: self.amber,
+            STATE_MOUNTED: self.blue,
+        }.get(state, self.muted)
+
+    def stylesheet(self):
+        t = self
+        return Template(_QSS).substitute(
+            bg=t.bg.name(), text=t.text.name(), surface=t.surface.name(),
+            hover=t.hover.name(), pressed=t.pressed.name(),
+            border=t.border.name(), border_strong=t.border_strong.name(),
+            border_soft=t.border_soft.name(), muted=t.muted.name(),
+            disabled=t.disabled.name(), green=t.green.name(),
+            green_hover=t.green_hover.name(), green_dim=t.green_dim.name(),
+            red=t.red.name(), red_border=_rgba(t.red, 45),
+            red_soft=_rgba(t.red, 14), link=t.link.name(),
+            selection=_rgba(t.selection, 28),
+            selection_hover=_rgba(t.selection, 36),
+            amber=t.amber.name(),
+        )
+
+
+_QSS = """
+QMainWindow, QDialog { background: $bg; }
+
+/* --- menu bar --------------------------------------------------- */
+QMenuBar { background: transparent; padding: 4px 10px 0 10px; }
+QMenuBar::item { background: transparent; padding: 6px 12px; border-radius: 6px; }
+QMenuBar::item:selected, QMenuBar::item:pressed { background: $hover; }
+
+/* --- text roles -------------------------------------------------- */
+QLabel#muted, QLabel#hint { color: $muted; }
+QLabel#section { color: $muted; font-weight: 600; }
+QLabel#badge {
+    color: $amber; border: 1px solid $amber; border-radius: 8px;
+    padding: 0 6px;
+}
+
+/* --- cards ------------------------------------------------------- */
+QFrame#card {
+    background: $surface; border: 1px solid $border; border-radius: 12px;
+}
+QFrame#sep { background: $border_soft; border: 0; min-height: 1px; max-height: 1px; }
+
+/* --- account list ------------------------------------------------ */
+QTreeWidget {
+    background: $surface; border: 1px solid $border; border-radius: 12px;
+    outline: 0;
+}
+QTreeWidget::item { border-bottom: 1px solid $border_soft; }
+QTreeWidget::item:hover { background: $hover; }
+QTreeWidget::item:selected, QTreeWidget::item:selected:hover,
+QTreeWidget::item:selected:!active { background: $selection; }
+QHeaderView { background: transparent; border: 0; }
+QHeaderView::section {
+    background: transparent; color: $muted; font-weight: 600;
+    border: 0; border-bottom: 1px solid $border; padding: 10px 14px;
+}
+
+/* --- log view ---------------------------------------------------- */
+QTextEdit#log {
+    background: $surface; border: 1px solid $border; border-radius: 10px;
+    padding: 8px;
+}
+
+/* --- splitter: invisible gutter, still draggable ------------------ */
+QSplitter::handle { background: transparent; }
+
+/* --- buttons ----------------------------------------------------- */
+QPushButton {
+    background: $surface; color: $text; border: 1px solid $border;
+    border-radius: 8px; padding: 0 16px; min-height: 34px;
+}
+QPushButton:hover { background: $hover; border-color: $border_strong; }
+QPushButton:pressed { background: $pressed; }
+
+QPushButton[role="primary"] {
+    background: $green; border-color: $green; color: white; font-weight: 600;
+}
+QPushButton[role="primary"]:hover { background: $green_hover; border-color: $green_hover; }
+
+QPushButton[role="danger"] { color: $red; border-color: $red_border; }
+QPushButton[role="danger"]:hover { background: $red_soft; border-color: $red; }
+
+QPushButton[role="link"] {
+    background: transparent; border: 0; color: $link;
+    min-height: 26px; padding: 0 10px; border-radius: 6px;
+}
+QPushButton[role="link"]:hover { background: $hover; }
+
+QPushButton:disabled {
+    background: transparent; color: $disabled; border-color: $border_soft;
+}
+QPushButton[role="primary"]:disabled {
+    background: $green_dim; border-color: $green_dim; color: rgba(255, 255, 255, 55%);
+}
+QPushButton[role="link"]:disabled { border: 0; color: $disabled; }
+"""

@@ -17,6 +17,11 @@ credential storage or auto-login of any kind.
 ![PySide6 User Interface](images/user_interface_pyside6.png)
 ![Grid Layout for Running Accounts](images/grid_layout.png)
 
+> Note: the UI was redesigned (filter box, action sidebar, status
+> dots, Settings cards — see CHANGES.md), but the screenshot above
+> still shows the pre-redesign UI. It needs a fresh capture from a
+> CachyOS run.
+
 ## Requirements
 
 * Linux
