@@ -1,85 +1,259 @@
 # GW2 Linux Multibox Launcher
 
-A lightweight Python GUI for managing and running multiple instances of Guild Wars 2 on Linux. This tool utilizes `fuse-overlayfs` to create lightweight, writable snapshots of the game folder, allowing multiple accounts to run simultaneously with separate configuration files (`Local.dat`, `GFXSettings.xml`) without duplicating the huge game client.
-It uses the approach Iiridayn used in their `gw2-linux-multibox-launcher` launcher script.
-https://github.com/Iiridayn/gw2-linux-multibox-launcher/
+A PySide6 GUI for managing and running multiple instances of Guild Wars 2
+on Linux. It uses `fuse-overlayfs` to create lightweight, writable snapshots
+of the game folder, so each account runs with its own configuration files
+(`Local.dat`, `GFXSettings.xml`) without duplicating the huge game client.
+
+This is a fork of [nunya83/gw2-alt-gui](https://github.com/nunya83/gw2-alt-gui)
+(base `d286f79`), which builds on the approach in Iiridayn's
+[`gw2-linux-multibox-launcher`](https://github.com/Iiridayn/gw2-linux-multibox-launcher/).
+See [CHANGES.md](CHANGES.md) for everything the fork changes relative to
+upstream. The short version: safety fixes to the account/supervisor code,
+queued launching, an event log, per-account window placement, last-launched
+tracking, a menu bar, and a Settings dialog that edits `config.sh` — and no
+credential storage or auto-login of any kind.
 
 ![PySide6 User Interface](images/user_interface_pyside6.png)
-![Tkinter User Interface](images/user_interface_tk.png)
 ![Grid Layout for Running Accounts](images/grid_layout.png)
-
-This is a fork of [nunya83/gw2-alt-gui](https://github.com/nunya83/gw2-alt-gui) (base `d286f79`). See [CHANGES.md](CHANGES.md) for everything the fork changes relative to upstream. The short version: safety fixes to the account/supervisor code, queued launching, an event log, per-account window placement, last-launched tracking, a menu bar, and a Settings dialog that edits `config.sh` — and no credential storage or auto-login of any kind.
-
-## Features
-
-*   **Account Management:** Create, rename, and delete separate profiles for your alt accounts. An account is a `<name>.dat` marker; a real (non-empty) `.dat` means the account has been configured, a 0-byte one means it has not.
-*   **Disk Efficient:** Uses `fuse-overlayfs` so each instance only takes up a few MBs of space for config files, sharing the main game installation.
-*   **Queued Launching:** Run appends accounts to a queue served by a single worker. At most `GW2_MAX_CLIENTS` game clients run at once, with `GW2_LAUNCH_DELAY` seconds between starts. Accounts already queued or running are skipped; Stop Queue clears pending launches (running games are left alone).
-*   **Grid Layout:** Optionally resizes and arranges selected game windows into a grid on your selected monitor (screen and aspect ratio come from `config.sh`).
-*   **Per-Account Placement:** Capture a running account's window position and size; it is restored on the next launch.
-*   **Last Launched:** The account list shows when each account was last launched ("1 hour ago", "2 days ago (11/29/26, 10:04 PM)", or "Never"). Only a confirmed running game window counts — Configure and spawn-only launches do not.
-*   **Event Log:** A Log window shows timestamped events — launches, supervisor exits, close/kill/cleanup, configure, update, add/rename/delete, grid layout, queue events.
-*   **Menu Bar:** Account / Placement / Config / View dropdowns replace the old toolbar. Config opens the Settings dialog or the raw `config.sh` editor.
-*   **Settings Dialog:** One row per `config.sh` option with type-appropriate editors. Saving writes `config.sh` on disk and applies the change to the running launcher without a restart.
-*   **Status:** Each account shows Stopped, Running, Running (Configure), or Queued.
-*   **Dual Interface:** Runs with a modern **PySide6 (Qt)** interface if available, falling back to **Tkinter** otherwise.
-*   **Lutris Friendly:** Can auto-detect and import environment variables from existing Lutris installations.
-
-## No auto-login, no stored credentials
-
-This fork deliberately stores no passwords and types no credentials. There is no keyring integration and no auto-login: first login for each account is manual, through Configure (see Usage). Configure stages the account's `Local.dat` so the game opens with your saved login; closing the game saves it back.
 
 ## Requirements
 
-*   Linux
-*   Python 3
-*   `fuse-overlayfs`
-*   `xdotool`
-*   `PySide6` (Recommended) or `tkinter`
+* Linux
+* Python 3.11+ (3.12 pinned for development, see `.python-version`)
+* [uv](https://docs.astral.sh/uv/) — manages the virtualenv and dependencies
+* `fuse-overlayfs` — overlay mounts, one per running account
+* `xdotool` — finding, renaming, moving, and resizing game windows
+* `xrandr` — monitor detection for Grid Layout
+* A Wine setup that runs Guild Wars 2, e.g. `umu-run` + GE-Proton
+  (in daily use on CachyOS this way; upstream was tested on Bazzite only).
+  Set the launcher command with `WINE` in `config.sh` (default `wine`).
+* `systemd-run` — only if you use the per-account RAM caps
+  (`GW2_MEMORY_MAX`); without it the caps are skipped with a warning.
 
-## Usage
+## Install
 
-1.  **Installation:**
-    Ensure you have the requirements installed.
-    ```bash
-    pip install PySide6  # Optional, for better GUI
-    # Install fuse-overlayfs and xdotool via your package manager
-    ```
+```bash
+git clone https://github.com/vloeibaarglas/gw2-alt-gui.git
+cd gw2-alt-gui
+uv sync          # creates .venv, installs PySide6 + the launcher
+uv run gw2-alt-gui
+```
 
-2.  **Setup:**
-    Run the script. It will generate a configuration file.
-    ```bash
-    python3 gw2-alt-gui.py
-    ```
-    If you use Lutris, it may auto-detect your installation. Otherwise, edit the generated `config.sh` to point to your `WINEPREFIX` (or use Config → Settings).
+`uv run gw2-alt-gui` is the only entry point. The old
+`python3 gw2-alt-gui.py` script is gone: the code now lives as the
+`gw2_alt_gui` package under `src/`, and the `gw2-alt-gui` console script
+is its entry point (`python -m gw2_alt_gui` works too).
 
-3.  **First login (per account):**
-    *   **Add Account:** Click "Add Account" to name a new instance.
-    *   **Configure:** Select the account and click "Configure (first login)" to launch the game in exclusive mode. Log in, check "Remember Password" and "Auto-play", set graphics to "Windowed", and close the game.
+## First run
 
-4.  **Multiboxing:**
-    *   **Run:** Select multiple accounts and click "Run". They start in a queue (see above); the Delay (s) field overrides `GW2_LAUNCH_DELAY` for that batch only.
-    *   **Grid Layout:** Select running accounts and click "Grid Layout" to arrange their windows.
+On first launch the launcher creates `~/.config/gw2alts/config.sh`.
+
+* **Lutris detected?** If `lutris` is installed and lists a Guild Wars 2
+  game, the launcher asks whether to auto-configure from it: it imports
+  the Lutris-exported environment into `config.sh` and points
+  `GW2_BASE_WINEPREFIX` at the Lutris prefix.
+* **Otherwise** it writes a blank template and opens it for editing. Set
+  `GW2_BASE_WINEPREFIX` to the Wine prefix containing the Guild Wars 2
+  install, then relaunch. (Or use Config → Settings — see below.)
+
+`config.sh` is the single source of truth for settings. Missing known
+options are appended with their defaults on startup (under an
+"# Options added by the launcher" header), so an old `config.sh` keeps
+working; existing values — even non-default ones — are never overwritten.
 
 ## Configuration
 
-All settings live in `config.sh` and are read at startup. The Settings dialog (Config → Settings) edits the same file. Missing options are appended with their defaults on startup, so an old `config.sh` keeps working.
+All settings live in `config.sh`. The Settings dialog (Config → Settings)
+edits the same file — one row per option — and applies changes to the
+running launcher without a restart.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `GW2_BASE_WINEPREFIX` | `""` | Wine prefix containing the Guild Wars 2 install. |
+| `WINE` | `wine` | Wine launcher command (`wine`, `umu-run`, …). |
 | `GW2_FLAGS` | `()` | Extra flags passed to the game. |
-| `GW2_ALT_DATA_DIR` | `~/.local/share/gw2alts` | Where account `.dat` markers live. |
+| `GW2_ALT_DATA_DIR` | `~/.local/share/gw2alts` | Where account `.dat` markers and graphics files live. |
 | `GW2_ALT_RUNTIME_DIR` | `~/.cache/gw2alts` | Where overlay runtime dirs, logs, and `.launched` stamps live. |
-| `GW2_MEMORY_MAX` | `""` | Per-account RAM cap (systemd-run scope), e.g. `8G`. |
-| `GW2_MEMORY_HIGH` | `""` | Per-account soft RAM cap, e.g. `6G`. |
-| `GW2_MEMORY_SWAP` | `""` | Per-account swap cap, e.g. `1G`. |
 | `GW2_MAX_CLIENTS` | `"4"` | Max game clients running at once (queued launches). |
 | `GW2_LAUNCH_DELAY` | `"5"` | Seconds between queued launches. |
-| `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup. |
+| `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup (takes effect on next restart). |
 | `GW2_GRID_SCREEN` | `"0"` | Screen index for Grid Layout (0 = first screen). |
 | `GW2_GRID_AR` | `"16:9"` | Target aspect ratio for Grid Layout, e.g. `16:9`. |
+| `GW2_MEMORY_MAX` | `""` | Per-account RAM cap (`systemd-run` scope), e.g. `8G`. Empty = no limit. |
+| `GW2_MEMORY_HIGH` | `""` | Per-account soft RAM cap, e.g. `6G`. |
+| `GW2_MEMORY_SWAP` | `""` | Per-account swap cap, e.g. `1G`. |
+| `WINEARCH` | `win64` | Wine architecture. |
+| `WINEESYNC` | `1` | `WINEESYNC` (eventfd-based sync). |
+| `WINEFSYNC` | `1` | `WINEFSYNC` (futex-based sync). |
+| `WINE_LARGE_ADDRESS_AWARE` | `1` | `WINE_LARGE_ADDRESS_AWARE`. |
+| `__GL_SHADER_DISK_CACHE` | `1` | `__GL_SHADER_DISK_CACHE`. |
+| `__GL_SHADER_DISK_CACHE_PATH` | `$GW2_BASE_WINEPREFIX` | `__GL_SHADER_DISK_CACHE_PATH`. |
+| `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP` | `1` | `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP`. |
+| `DXVK_LOG_LEVEL` | `none` | `DXVK_LOG_LEVEL` (`none`, `error`, `warn`, `info`, `debug`). |
+| `WINEDEBUG` | `-all` | `WINEDEBUG` channels (`-all` silences Wine output). |
+| `PROTONPATH` | *(unset)* | `PROTONPATH` (Lutris/umu Proton build). Optional — only written when set. |
+| `UMU_LOG` | *(unset)* | `UMU_LOG`: log umu-run activity. Optional. |
+| `DRI_PRIME` | *(unset)* | `DRI_PRIME` GPU selector, e.g. `1002:73bf`. Optional. |
+| `VK_ICD_FILENAMES` | *(unset)* | `VK_ICD_FILENAMES` (Vulkan driver JSON). Optional. |
+| `VK_DRIVER_FILES` | *(unset)* | `VK_DRIVER_FILES` (Vulkan driver JSON). Optional. |
+| `WINEDLLOVERRIDES` | *(unset)* | `WINEDLLOVERRIDES`, e.g. `dxgi=n,b`. Optional. |
+| `LD_LIBRARY_PATH` | *(unset)* | `LD_LIBRARY_PATH` (Lutris runtime libs). Optional. |
 
-## Notes
+Account state lives in two more places: `settings.json` next to `config.sh`
+holds per-account window placements only; the runtime dir holds overlay
+mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
+`<name>.launched` stamps.
 
-Upstream was tested on Bazzite only. This fork is in daily use on CachyOS (umu-run + GE-Proton). On Wayland, `xdotool` window search works for the game window, so rename/grid handling works; the Wayland warning can be silenced with `GW2_DISABLE_WAYLAND_WARNING`.
+## First login (per account)
+
+1. **Add Account:** Account → Add Account. Names must be plain tokens —
+   letters, digits, `_`, `-` only (no spaces, `/`, `..`, or leading `-`).
+   An account is a `<name>.dat` marker; a real (non-empty) `.dat` means the
+   account has been configured, a 0-byte one means it has not.
+2. **Configure:** Select the account and click **Configure (first login)**.
+   This runs the game once on the base prefix in exclusive mode: log in,
+   check "Remember Password" and "Auto-play", set graphics to "Windowed",
+   and close the game. Your login is saved back into the account's
+   `.dat` / `.xml` files. While one Configure runs, no other exclusive
+   operation can start (lockfile `using_base_install.lock`).
+
+## Multiboxing
+
+* **Run:** Select multiple accounts and click **Run (Launch)**. Launches
+  are queued: at most `GW2_MAX_CLIENTS` game clients run at once, with
+  `GW2_LAUNCH_DELAY` seconds between starts (the Delay (s) field overrides
+  the delay for that batch only — it never writes `config.sh`). Accounts
+  already queued or running are skipped; **Stop Queue** clears pending
+  launches and leaves running games alone. Queued accounts show "Queued"
+  in the list.
+* **Grid Layout:** Select running accounts and click **Grid Layout** to tile
+  their windows in a grid on the configured screen (`GW2_GRID_SCREEN` /
+  `GW2_GRID_AR`).
+* **Per-account placement:** With an account's game window arranged where
+  you want it, select it and use Placement → Capture Placement. Every later
+  launch restores that position/size (Windowed mode only). Placement →
+  Clear Placement removes it.
+* **Last Launched:** The account list shows when each account was last
+  launched ("1 hour ago", "2 days ago (11/29/26, 10:04 PM)", or "Never").
+  Only a confirmed running game window counts — Configure and spawn-only
+  launches do not.
+* **Event Log:** View → Log opens a live, scrollable log window with
+  timestamped events — launches, supervisor exits, close/kill/cleanup,
+  configure, update, add/rename/delete, grid layout, queue events.
+  In-memory only; it clears when the launcher closes.
+* **Status:** Each account shows Stopped, Running, Running (Configure),
+  Queued, or Mounted (Idle) — the last only when the overlay really is
+  mounted. The status bar shows "N accounts · M running · K queued" plus
+  the selected account's saved placement. Double-click an account to bring
+  its game window forward.
+* **Maintenance:** Update game files runs the updater (`-image`) per
+  account; Close window asks the game windows to close; Force quit kills
+  the clients; Unmount overlays kills the overlay wineserver and unmounts.
+
+## No auto-login, no stored credentials
+
+This fork deliberately stores no passwords and types no credentials. There
+is no keyring integration and no auto-login: first login for each account is
+manual, through Configure (see above). Configure stages the account's
+`Local.dat` so the game opens with your saved login; closing the game saves
+it back.
+
+## Wayland / xdotool
+
+All window handling is `xdotool` (X11). On a Wayland session, `xdotool`
+only sees XWayland clients: whether it sees the game depends on Wine's
+driver, not the session type. Wine on its X11 driver runs the game as an
+XWayland window (works); Wine on its Wayland driver makes it a native
+Wayland window (`xdotool` blind — rename and grid layout silently do
+nothing). The launcher warns at startup on a Wayland session, and the
+supervisor warns if `xdotool` never sees a game window during a run.
+
+Decisive pre-flight — launch one GW2 instance, then run:
+
+```bash
+xdotool search --onlyvisible --name "^Guild Wars 2$"
+```
+
+A window id back means the launcher's window handling works under your
+setup; empty means you need an X11 session at login or Wine forced onto
+its X11 driver. The warning can be silenced with
+`GW2_DISABLE_WAYLAND_WARNING=1`.
+
+## Project layout
+
+```
+src/gw2_alt_gui/
+  __main__.py      Entry point: --supervisor dispatch + GUI startup
+  __init__.py      Package version
+  constants.py     Paths (XDG dirs, config.sh, settings.json), button height
+  events.py        In-memory event log (Log window)
+  proc.py          Subprocess wrappers with DEBUG logging
+  safety.py        Account-name validation, exclusive lockfile, verified
+                   unmounts, timestamped .bak backups, memory limits
+  config.py        config.sh defaults (single source of truth), Settings
+                   option table, loading via bash, shell quoting, Lutris import
+  launcher.py      GW2Launcher: overlays, exclusive runs, account lifecycle
+  supervisor.py    Supervisor process: mount, launch Wine, rename window,
+                   guaranteed cleanup
+  queue.py         Queued multi-launch worker, Configure markers, status
+  placement.py     Per-account window placement (capture/apply)
+  tracking.py      Last-launched timestamps + relative-time display
+  windows.py       xdotool helpers: activate, grid layout, monitors
+  gui/
+    dialog.py      Qt Settings dialog (one row per config.sh option)
+    main_window.py Qt main window: list, panels, menu bar, log window
+tests/             pytest smoke tests (no display, no game needed)
+```
+
+## Development
+
+```bash
+uv sync --dev     # dev dependencies: pytest, ruff
+uv run ruff check src tests
+uv run pytest -q
+uv run python -m gw2_alt_gui --help
+```
+
+To try the GUI headless (no display server), Qt's offscreen platform works
+for a smoke test:
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run python -m gw2_alt_gui
+```
+
+Note this still needs a `config.sh` with `GW2_BASE_WINEPREFIX` set, and it
+will show the first-run / config dialogs instead of the main window if the
+config is missing — that is the expected behaviour, not a failure.
+
+## Troubleshooting
+
+* **"Mounted (Idle)" that won't clear / stale mount:** select the account
+  and use **Unmount overlays**. If that fails, the mount is still busy —
+  kill the hanging game processes, then retry. As a last resort:
+  `fusermount -uz ~/.cache/gw2alts/<name>` (lazy unmount), then clean up.
+  Never delete an `upper-<name>` / `work-<name>` dir under a live mount;
+  the launcher refuses to do so and raises instead.
+* **A launch failed:** check `~/.cache/gw2alts/<name>.err` (setup errors)
+  and `~/.cache/gw2alts/<name>.log` (game output). A supervisor that is
+  killed (crash, shutdown, OOM) still unmounts via its cleanup path; a
+  leftover `<name>.pid` with no live process is stale and is ignored once
+  the mount is gone.
+* **"Runtime dir and Wine prefix are on different devices":** the overlay
+  and the prefix must live on the same filesystem, or every launch copies
+  the whole install. Move `GW2_ALT_RUNTIME_DIR` onto the prefix's device.
+* **"Could not acquire exclusive lock":** a Configure/Update is already
+  running (the lock names its pid). If that pid is dead the lock is stale
+  and the next attempt reclaims it.
+* **Configure left your main login alone:** exclusive runs never overwrite
+  a stranded `Local.dat.bak` — it is moved to a timestamped backup first,
+  and the real files are restored even if the game crashes.
+* **Grid Layout does nothing:** check `xrandr` sees the monitor and the
+  game window is visible to `xdotool` (see Wayland above).
+
+## License
+
+MIT — see [LICENSE](LICENSE). Upstream code by
+[nunya83](https://github.com/nunya83/gw2-alt-gui) and
+[Iiridayn](https://github.com/Iiridayn/gw2-linux-multibox-launcher/);
+fork changes are documented in [CHANGES.md](CHANGES.md).

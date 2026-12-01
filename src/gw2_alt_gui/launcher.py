@@ -1,0 +1,389 @@
+"""GW2Launcher: overlay setup/cleanup, exclusive (base-prefix)
+runs, and account lifecycle (list/rename/delete/close/kill)."""
+import os
+import shutil
+import signal
+import subprocess
+from pathlib import Path
+
+from .constants import DEBUG
+from .proc import check_call_cmd, check_output_cmd, run_cmd
+from .safety import (
+    ExclusiveLock,
+    backup_existing,
+    build_memory_limit_cmd,
+    current_username,
+    is_mounted,
+    is_valid_account_name,
+    safe_unmount,
+    validate_account_name,
+)
+
+
+def get_drive(path):
+    """Replicates df -P | awk ... to check filesystem boundaries."""
+    try:
+        res = check_output_cmd(['df', '-P', str(path)], text=True)
+        return res.strip().splitlines()[-1].split()[0]
+    except Exception:
+        return "unknown"
+
+def get_game_exe(wine_prefix):
+    """Finds the GW2 exe in the prefix."""
+    base = Path(wine_prefix) / "drive_c/Program Files/Guild Wars 2"
+    try:
+        exes = list(base.glob("*-64.exe"))
+        if exes:
+            return exes[0].name
+    except Exception:
+        pass
+    return "Gw2-64.exe"
+
+class GW2Launcher:
+    def __init__(self, config):
+        self.config = config
+        self.wine_prefix = Path(config['GW2_BASE_WINEPREFIX'])
+        self.runtime_dir = Path(config['GW2_ALT_RUNTIME_DIR'])
+        self.data_dir = Path(config['GW2_ALT_DATA_DIR'])
+        self.wine_cmd = config['WINE']
+        self.flags = config['GW2_FLAGS']
+        try:
+            self.max_clients = max(1, int(config.get('GW2_MAX_CLIENTS', 4)))
+        except (TypeError, ValueError):
+            self.max_clients = 4
+        try:
+            self.launch_delay = max(0.0, float(config.get('GW2_LAUNCH_DELAY', 5.0)))
+        except (TypeError, ValueError):
+            self.launch_delay = 5.0
+        self.disable_wayland_warning = bool(config.get('GW2_DISABLE_WAYLAND_WARNING', False))
+        try:
+            self.grid_screen = max(0, int(config.get('GW2_GRID_SCREEN', 0)))
+        except (TypeError, ValueError):
+            self.grid_screen = 0
+        self.grid_ar = str(config.get('GW2_GRID_AR') or "16:9")
+        self.game_exe = get_game_exe(self.wine_prefix)
+        self.gfx_file = f"GFXSettings.{self.game_exe}.xml"
+        self.memory_limit_cmd = build_memory_limit_cmd(config)
+
+    def check_reqs(self):
+        if not shutil.which("fuse-overlayfs"):
+            raise Exception("fuse-overlayfs is missing. Install it (e.g. sudo pacman -S fuse-overlayfs) and restart the launcher.")
+        if not shutil.which("xdotool"):
+            raise Exception("xdotool is missing. Install it (e.g. sudo pacman -S xdotool) and restart the launcher.")
+        if not shutil.which(self.wine_cmd):
+            raise Exception(f"Wine command {self.wine_cmd!r} not found. Check WINE in config.sh.")
+        if not self.wine_prefix.exists():
+            raise Exception(f"Wine prefix not found at {self.wine_prefix}")
+
+    def list_accounts(self):
+        if not self.data_dir.exists():
+            return []
+        # Skip any on-disk name that fails validation: it must never be
+        # passed into path or xdotool operations.
+        return sorted([f.stem for f in self.data_dir.glob("*.dat")
+                       if is_valid_account_name(f.stem)])
+
+    def rename_account(self, old_name, new_name):
+        validate_account_name(old_name)
+        validate_account_name(new_name)
+        if not new_name: return
+        if (self.runtime_dir / f"{old_name}.pid").exists() or (self.runtime_dir / old_name).exists():
+            raise Exception("Account is currently running or mounted.")
+            
+        old_dat = self.data_dir / f"{old_name}.dat"
+        new_dat = self.data_dir / f"{new_name}.dat"
+        if new_dat.exists():
+            raise Exception("New name already exists.")
+            
+        if old_dat.exists():
+            shutil.move(old_dat, new_dat)
+            
+        old_gfx = self.data_dir / f"{old_name}.xml"
+        new_gfx = self.data_dir / f"{new_name}.xml"
+        if old_gfx.exists():
+            shutil.move(old_gfx, new_gfx)
+
+        old_launched = self.runtime_dir / f"{old_name}.launched"
+        new_launched = self.runtime_dir / f"{new_name}.launched"
+        if old_launched.exists():
+            shutil.move(old_launched, new_launched)
+
+    def delete_account(self, name):
+        validate_account_name(name)
+        if (self.runtime_dir / f"{name}.pid").exists() or (self.runtime_dir / name).exists():
+            raise Exception(f"Account {name} is running or mounted.")
+            
+        dat = self.data_dir / f"{name}.dat"
+        if dat.exists(): dat.unlink()
+
+        gfx = self.data_dir / f"{name}.xml"
+        if gfx.exists(): gfx.unlink()
+
+        launched = self.runtime_dir / f"{name}.launched"
+        if launched.exists(): launched.unlink()
+
+    def setup_dirs(self):
+        if not self.runtime_dir.exists():
+            self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        if not self.data_dir.exists():
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            # Initial Copy logic from shell script
+            src_gfx = self.wine_prefix / f"drive_c/users/{current_username()}/AppData/Roaming/Guild Wars 2/{self.gfx_file}"
+            if src_gfx.exists():
+                shutil.copy(src_gfx, self.data_dir)
+
+        # Drive check
+        if get_drive(self.wine_prefix) != get_drive(self.runtime_dir):
+            raise Exception("Runtime dir and Wine prefix are on different devices. This causes slow copies. Update config.sh.")
+
+    def setup_account(self, name):
+        """Prepares the overlay mount for an account."""
+        validate_account_name(name)
+        acc_runtime = self.runtime_dir / name
+        upper = self.runtime_dir / f"upper-{name}"
+        work = self.runtime_dir / f"work-{name}"
+
+        if acc_runtime.exists() and not is_mounted(acc_runtime):
+            # Stale mountpoint dir left by a crash: never copy files into a
+            # plain directory and launch against it. Move it aside instead.
+            stale = backup_existing(acc_runtime)
+            print(f"Moved stale mountpoint dir {acc_runtime} aside to {stale}")
+
+        if not acc_runtime.exists():
+            acc_runtime.mkdir(parents=True, exist_ok=True)
+            work.mkdir(parents=True, exist_ok=True)
+
+            # Handle template upper dir
+            template_upper = self.data_dir / "upper"
+            if template_upper.exists():
+                if upper.exists(): shutil.rmtree(upper)
+                shutil.copytree(template_upper, upper)
+            else:
+                upper.mkdir(parents=True, exist_ok=True)
+
+            cmd = [
+                "fuse-overlayfs",
+                "-o", f"lowerdir={self.wine_prefix}",
+                "-o", f"upperdir={upper}",
+                "-o", f"workdir={work}",
+                str(acc_runtime)
+            ]
+            check_call_cmd(cmd)
+            if not is_mounted(acc_runtime):
+                raise Exception(
+                    f"fuse-overlayfs returned success but {acc_runtime} is not "
+                    "mounted. Check that fuse-overlayfs works on this system."
+                )
+
+        # Copy GFX and Local.dat
+        dest_conf_dir = acc_runtime / f"drive_c/users/{current_username()}/AppData/Roaming/Guild Wars 2"
+        dest_conf_dir.mkdir(parents=True, exist_ok=True)
+
+        account_gfx = self.data_dir / f"{name}.xml"
+        template_gfx = self.data_dir / self.gfx_file
+        if account_gfx.exists():
+            shutil.copy(account_gfx, dest_conf_dir / self.gfx_file)
+        elif template_gfx.exists():
+            shutil.copy(template_gfx, dest_conf_dir)
+        else:
+            raise Exception(
+                f"Template graphics file {template_gfx} is missing. Run "
+                "'Configure (first login)' once on the base prefix (or copy a "
+                f"{self.gfx_file} into {self.data_dir}) before launching."
+            )
+
+        dat_file = self.data_dir / f"{name}.dat"
+        # A 0-byte .dat is an unconfigured marker, not a saved login:
+        # staging it as Local.dat makes the game fail with
+        # "unable to open archive file". Skip it so the game starts fresh.
+        if dat_file.exists() and dat_file.stat().st_size > 0:
+            shutil.copy(dat_file, dest_conf_dir / "Local.dat")
+
+        # Addon override files, if any (upstream _addons support)
+        addons_src = self.data_dir / "_addons"
+        if addons_src.is_dir():
+            addons_dest = acc_runtime / "drive_c/Program Files/Guild Wars 2/addons"
+            addons_dest.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(addons_src, addons_dest, dirs_exist_ok=True)
+
+    def cleanup_account(self, name):
+        validate_account_name(name)
+        acc_runtime = self.runtime_dir / name
+        upper = self.runtime_dir / f"upper-{name}"
+        work = self.runtime_dir / f"work-{name}"
+        if not acc_runtime.exists() and not upper.exists() and not work.exists():
+            return
+        # Kill this overlay's wineserver first so the mount is not busy.
+        env = os.environ.copy()
+        env["WINEPREFIX"] = str(acc_runtime)
+        try:
+            run_cmd(["wineserver", "-k"], env=env, check=False)
+        except Exception:
+            pass
+        if acc_runtime.exists():
+            if not safe_unmount(acc_runtime):
+                raise Exception(
+                    f"Could not unmount {acc_runtime}; upper/work dirs left in "
+                    "place. Kill the hanging game processes and retry Cleanup."
+                )
+            # Only delete the upper/work dirs after the unmount is verified.
+            try:
+                if upper.exists():
+                    shutil.rmtree(upper)
+                if work.exists():
+                    shutil.rmtree(work)
+                acc_runtime.rmdir()
+            except Exception as e:
+                print(f"Cleanup warning: {e}")
+        else:
+            # No mountpoint: remove orphaned upper/work dirs.
+            try:
+                if upper.exists():
+                    shutil.rmtree(upper)
+                if work.exists():
+                    shutil.rmtree(work)
+            except Exception as e:
+                print(f"Cleanup warning: {e}")
+
+    def close_account(self, name):
+        validate_account_name(name)
+        pid_file = self.runtime_dir / f"{name}.pid"
+        if pid_file.exists():
+            try:
+                pid = pid_file.read_text().strip()
+                # Find the visible window for the given PID
+                result = check_output_cmd(
+                    ["xdotool", "search", "--onlyvisible", "--pid", pid],
+                    text=True,
+                    stderr=subprocess.DEVNULL
+                ).strip()
+
+                if result:
+                    window_id = result.splitlines()[0]
+                    run_cmd(["xdotool", "windowquit", window_id], check=False)
+            except subprocess.CalledProcessError:
+                # No window found, probably already closed.
+                pass
+            except Exception as e:
+                print(f"Error closing {name}: {e}")
+
+    def kill_account(self, name):
+        validate_account_name(name)
+        pid_file = self.runtime_dir / f"{name}.pid"
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text().strip())
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, ValueError):
+                pass
+            except Exception as e:
+                print(f"Error killing {name}: {e}")
+        # A hung wineserver keeps the overlay busy; kill it too.
+        env = os.environ.copy()
+        env["WINEPREFIX"] = str(self.runtime_dir / name)
+        try:
+            run_cmd(["wineserver", "-k"], env=env, check=False)
+        except Exception as e:
+            print(f"Error killing wineserver for {name}: {e}")
+
+    def run_exclusive(self, name, args):
+        """Runs game with base prefix for updates or config."""
+        validate_account_name(name)
+        # Refuse while the account is running in an overlay, and refuse a
+        # second concurrent exclusive operation (lockfile).
+        if (self.runtime_dir / f"{name}.pid").exists() or is_mounted(self.runtime_dir / name):
+            raise Exception(f"Account {name} is currently running; finish or kill it first.")
+        with ExclusiveLock(self.runtime_dir):
+            self._run_exclusive_locked(name, args)
+
+    def _run_exclusive_locked(self, name, args):
+        env = os.environ.copy()
+        env["WINEPREFIX"] = str(self.wine_prefix)
+
+        user = current_username()
+        gw2_appdata = self.wine_prefix / f"drive_c/users/{user}/AppData/Roaming/Guild Wars 2"
+        local_dat = gw2_appdata / "Local.dat"
+        dat_bak = gw2_appdata / "Local.dat.bak"
+        account_dat = self.data_dir / f"{name}.dat"
+
+        # GFX Settings paths
+        gfx_xml = gw2_appdata / self.gfx_file
+        gfx_bak = gw2_appdata / (self.gfx_file + ".bak")
+        account_gfx = self.data_dir / f"{name}.xml"
+
+        # Never overwrite a stranded .bak: move it to a timestamped backup.
+        if dat_bak.exists():
+            stale = backup_existing(dat_bak)
+            print(f"Found stranded Local.dat.bak; moved it aside to {stale}")
+        if gfx_bak.exists():
+            stale = backup_existing(gfx_bak)
+            print(f"Found stranded {self.gfx_file}.bak; moved it aside to {stale}")
+
+        # Backup Local.dat
+        if local_dat.exists():
+            shutil.move(local_dat, dat_bak)
+
+        # Backup GFX
+        if gfx_xml.exists():
+            shutil.move(gfx_xml, gfx_bak)
+
+        # Stage Account Local.dat (skip a 0-byte marker: the game cannot
+        # open a 0-byte archive, so a fresh account must start with no
+        # Local.dat and create one on login).
+        if account_dat.exists() and account_dat.stat().st_size > 0:
+            shutil.copy(account_dat, local_dat)
+
+        # Stage Account GFX
+        if account_gfx.exists():
+            shutil.copy(account_gfx, gfx_xml)
+        elif (self.data_dir / self.gfx_file).exists():
+            shutil.copy(self.data_dir / self.gfx_file, gfx_xml)
+        elif gfx_bak.exists():
+            shutil.copy(gfx_bak, gfx_xml)
+
+        log_file = self.runtime_dir / f"{name}.log"
+
+        print(f"Running exclusive command for {name}...")
+        cmd = [self.wine_cmd, str(self.wine_prefix / f"drive_c/Program Files/Guild Wars 2/{self.game_exe}")] + args
+        if DEBUG: print(f"DEBUG: Executing {cmd} with WINEPREFIX={env.get('WINEPREFIX', '')}")
+
+        try:
+            with open(log_file, "w") as log:
+                result = run_cmd(cmd, env=env, stdout=log, stderr=log)
+            if result.returncode != 0:
+                # Retry once on a nonzero exit (upstream behaviour).
+                print(f"Exclusive run for {name} exited with code {result.returncode}; retrying once...")
+                with open(log_file, "a") as log:
+                    result = run_cmd(cmd, env=env, stdout=log, stderr=log)
+        finally:
+            # Restore the real files no matter how the run ended.
+            self._restore_exclusive_files(local_dat, dat_bak, account_dat,
+                                          gfx_xml, gfx_bak, account_gfx)
+
+        # Sync to runtime if exists
+        acc_runtime_dat = self.runtime_dir / f"{name}/drive_c/users/{user}/AppData/Roaming/Guild Wars 2/Local.dat"
+        acc_runtime_gfx = self.runtime_dir / f"{name}/drive_c/users/{user}/AppData/Roaming/Guild Wars 2/{self.gfx_file}"
+
+        if (self.runtime_dir / name).exists():
+             # Note: simple copy might fail if file in use, but run_exclusive assumes game closed
+             if account_dat.exists(): shutil.copy(account_dat, acc_runtime_dat)
+             if account_gfx.exists(): shutil.copy(account_gfx, acc_runtime_gfx)
+
+    def _restore_exclusive_files(self, local_dat, dat_bak, account_dat,
+                                 gfx_xml, gfx_bak, account_gfx):
+        """Save the account files, then move the real files back (never copy)."""
+        try:
+            if local_dat.exists():
+                shutil.move(local_dat, account_dat)
+        except Exception as e:
+            print(f"Warning: could not save Local.dat for account: {e}")
+        if dat_bak.exists():
+            shutil.move(dat_bak, local_dat)
+
+        try:
+            if gfx_xml.exists():
+                shutil.move(gfx_xml, account_gfx)
+        except Exception as e:
+            print(f"Warning: could not save GFX settings for account: {e}")
+        if gfx_bak.exists():
+            shutil.move(gfx_bak, gfx_xml)
