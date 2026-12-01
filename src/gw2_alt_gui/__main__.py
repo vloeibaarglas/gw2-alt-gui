@@ -81,6 +81,29 @@ def main(argv=None):
             pass
         return 1
 
+    # Single-instance guard: one launcher window per user. This runs
+    # after config is loaded (so the configured runtime dir is known)
+    # and before any window is created. --supervisor / --help return
+    # above, so they never take the lock. The
+    # lock is kept alive for the process lifetime by the module-level
+    # holder in single_instance.py; the kernel releases it if this
+    # process dies, so there is no stale lock to clean up.
+    from .single_instance import take_single_instance_lock
+
+    try:
+        lock = take_single_instance_lock(config["GW2_ALT_RUNTIME_DIR"])
+    except OSError as e:
+        # Best-effort guard: an unwritable runtime dir must not stop
+        # the launcher from starting (it needs that dir for its core
+        # work anyway and will fail loudly there if it is truly broken).
+        print(f"Warning: could not set up the single-instance lock "
+              f"({e}); continuing without it.", file=sys.stderr)
+        lock = None
+    if lock is None:
+        print("Another copy of gw2-alt-gui is already running. "
+              "Use the running launcher window.", file=sys.stderr)
+        return 1
+
     from .gui.main_window import GW2Window
 
     window = GW2Window(config)

@@ -159,6 +159,9 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   (follow the desktop), Light, and Dark. It applies immediately and is
   stored as `GW2_THEME` in `config.sh`; the same choice is in
   Settings → Settings… under Theme.
+* **Single instance:** Only one launcher window runs at a time. Starting
+  a second copy prints "Another copy of gw2-alt-gui is already running."
+  and exits instead of opening another window.
 * **Maintenance:** Update game files runs the updater (`-image`) per
   account; Close window asks the game windows to close; Force quit kills
   the clients; Unmount overlays kills the overlay wineserver and unmounts.

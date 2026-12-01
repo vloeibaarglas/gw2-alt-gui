@@ -1,0 +1,87 @@
+"""Single-instance guard (single_instance.py): flock-based, one
+launcher window per user. Qt-free, so these run headlessly.
+
+The entry-point tests drive main() with --help / --supervisor
+and assert neither takes the lock; the GUI path itself cannot run
+headlessly (it needs Qt), so it is covered by the grep proof in the
+commit message, not here.
+"""
+import gw2_alt_gui.__main__ as main_mod
+import gw2_alt_gui.single_instance as si
+from gw2_alt_gui.single_instance import SingleInstanceLock, take_single_instance_lock
+
+
+def test_acquire_second_fails_release_allows_reacquire(tmp_path):
+    first = SingleInstanceLock(tmp_path)
+    assert first.acquire() is True
+    assert first.held is True
+    assert first.path.exists()
+    # PID is diagnostics only, but it should be this process.
+    assert first.path.read_text().strip().isdigit()
+
+    second = SingleInstanceLock(tmp_path)
+    assert second.acquire() is False
+    assert second.held is False
+
+    first.release()
+    assert first.held is False
+    # The lock file stays on disk (the kernel releases the lock, not
+    # the file); a new lock on it succeeds.
+    assert SingleInstanceLock(tmp_path).acquire() is True
+
+
+def test_context_manager_releases(tmp_path):
+    with SingleInstanceLock(tmp_path) as lock:
+        assert lock.held is True
+        assert SingleInstanceLock(tmp_path).acquire() is False
+    assert lock.held is False
+    assert SingleInstanceLock(tmp_path).acquire() is True
+
+
+def test_take_lock_second_call_returns_none(tmp_path, monkeypatch):
+    first = take_single_instance_lock(tmp_path)
+    assert first is not None
+    try:
+        assert take_single_instance_lock(tmp_path) is None
+    finally:
+        first.release()
+        monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
+
+
+def test_acquire_raises_when_runtime_dir_unusable(tmp_path):
+    # The runtime "dir" is a file: mkdir cannot create the lock path.
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    lock = SingleInstanceLock(blocker)
+    try:
+        lock.acquire()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("acquire should raise OSError on an unusable dir")
+
+
+def test_help_takes_no_lock(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
+    assert main_mod.main(["--help"]) == 0
+    assert "Usage:" in capsys.readouterr().out
+    assert not (tmp_path / "launcher.lock").exists()
+    assert si._ACTIVE_LOCK is None
+
+
+def test_supervisor_bypasses_lock(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        main_mod, "load_config",
+        lambda: {"GW2_ALT_RUNTIME_DIR": str(tmp_path)},
+    )
+    monkeypatch.setattr(
+        main_mod, "supervisor_main",
+        lambda name, config: calls.append(name),
+    )
+    monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
+    assert main_mod.main(["--supervisor", "alt"]) == 0
+    assert calls == ["alt"]
+    assert not (tmp_path / "launcher.lock").exists()
+    assert si._ACTIVE_LOCK is None
+
