@@ -303,8 +303,9 @@ change, everything the launcher does does not.
   and a second main window). PySide6 is now the only GUI and a hard
   dependency. Jerry runs the Qt GUI; the fallback was untested dead
   weight that doubled every UI change. Deleted
-  `images/user_interface_tk.png` with it; the README no longer
-  references Tkinter.
+  `images/user_interface_tk.png` with it; the README mentions Tkinter
+  only in its one-line removal note, and `tests/test_no_tkinter.py`
+  fails the build if any Tk reference creeps back.
 - **Duplicated config defaults removed:** `CONFIG_TAIL_DEFAULTS` listed
   the same five options as `CONFIG_DEFAULTS` with a comment begging to
   keep them in sync. One list is now the source of truth;
