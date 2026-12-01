@@ -173,11 +173,7 @@ class SettingsDialog(QDialog):
             if changes:
                 changed = update_config_file_values(changes)
                 if changed:
-                    if self.window.reload_config():
-                        # The Delay field shows the config default unless
-                        # edited for one batch; re-sync it so the next
-                        # Run uses the new value.
-                        self.window.sync_delay_field()
+                    self.window.reload_config()
                     # Names only — never values (paths can be personal).
                     log_event(f"Settings changed: {', '.join(changed)}")
             self.accept()

@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -133,10 +132,7 @@ class GW2Window(QMainWindow):
             splitter.addWidget(actions_widget)
 
             # Launch group — every panel button is full panel width at
-            # BUTTON_HEIGHT, so no group looks larger than another. The
-            # Delay control lives on its own row (it is a per-batch knob,
-            # not part of the Run button); it defaults to the
-            # GW2_LAUNCH_DELAY config value.
+            # BUTTON_HEIGHT, so no group looks larger than another.
             grp_actions = QGroupBox("Launch")
             actions_grp_layout = QVBoxLayout(grp_actions)
 
@@ -146,15 +142,6 @@ class GW2Window(QMainWindow):
             self.btn_run.setToolTip("Launch the selected accounts (queued, up to the max-clients limit).")
             self.btn_run.clicked.connect(lambda: self.do_action("run"))
             actions_grp_layout.addWidget(self.btn_run)
-
-            h_delay = QHBoxLayout()
-            h_delay.addWidget(QLabel("Delay (s):"))
-            self.delay_input = QLineEdit(str(self.launcher.launch_delay))
-            self.delay_input.setToolTip("Seconds between queued launches. Per-batch override — the default is GW2_LAUNCH_DELAY in config.sh (Settings).")
-            self.delay_input.setFixedWidth(40)
-            h_delay.addWidget(self.delay_input)
-            h_delay.addStretch(1)
-            actions_grp_layout.addLayout(h_delay)
 
             self.btn_stop_queue = QPushButton("Stop Queue")
             self.btn_stop_queue.setFixedHeight(BUTTON_HEIGHT)
@@ -239,13 +226,6 @@ class GW2Window(QMainWindow):
             self.timer = QTimer()
             self.timer.timeout.connect(self.poll_status)
             self.timer.start(2000)
-
-        def sync_delay_field(self):
-            """Reset the Launch-panel Delay field to the config default
-            (GW2_LAUNCH_DELAY). Called after a Settings save so the
-            next Run uses the new value; a per-batch edit is only ever
-            typed in by hand."""
-            self.delay_input.setText(str(self.launcher.launch_delay))
 
         def reload_config(self):
             """Re-read config.sh and rebuild the launcher in place, so
@@ -465,16 +445,11 @@ class GW2Window(QMainWindow):
             if not names: return
 
             if action == "run":
-                # Per-batch override only: bad input falls back to the
-                # config value, a negative delay is clamped to 0, and
-                # nothing is written back anywhere — config.sh is the
-                # only source of truth for the default.
-                try:
-                    delay = max(0.0, float(self.delay_input.text()))
-                except ValueError:
-                    delay = self.launcher.launch_delay
-
-                enqueue_launches(names, delay, self.launcher.max_clients)
+                # The delay comes from config.sh (GW2_LAUNCH_DELAY),
+                # clamped >= 0 in GW2Launcher; there is no per-batch
+                # override anymore.
+                enqueue_launches(names, self.launcher.launch_delay,
+                                 self.launcher.max_clients)
 
             elif action == "config":
                 if len(names) > 1:

@@ -124,8 +124,8 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
 
 * **Run:** Select multiple accounts and click **Run (Launch)**. Launches
   are queued: at most `GW2_MAX_CLIENTS` game clients run at once, with
-  `GW2_LAUNCH_DELAY` seconds between starts (the Delay (s) field overrides
-  the delay for that batch only — it never writes `config.sh`). Accounts
+  `GW2_LAUNCH_DELAY` seconds between starts (set it in `config.sh` or via
+  Config → Settings). Accounts
   already queued or running are skipped; **Stop Queue** clears pending
   launches and leaves running games alone. Queued accounts show "Queued"
   in the list.

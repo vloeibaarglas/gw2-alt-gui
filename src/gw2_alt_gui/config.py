@@ -53,7 +53,7 @@ CONFIG_TAIL_NAMES = (
 
 CONFIG_DEFAULT_COMMENTS = {
     "GW2_MAX_CLIENTS": "Max number of game clients to run at once (queued launches).",
-    "GW2_LAUNCH_DELAY": "Seconds between queued launches (the Launch-panel Delay field overrides this for one batch).",
+    "GW2_LAUNCH_DELAY": "Seconds between queued launches.",
     "GW2_DISABLE_WAYLAND_WARNING": 'Set to "1" to hide the Wayland/xdotool warning at startup.',
     "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
@@ -328,9 +328,8 @@ def load_settings():
     # now reads them from config.sh (GW2_GRID_SCREEN / GW2_GRID_AR), so
     # they are no longer defaults — an old settings.json may still carry
     # them, but nothing reads them anymore. Same for the launch delay:
-    # it used to persist here as launch_delay, but the default now comes
-    # from config.sh (GW2_LAUNCH_DELAY); the Launch-panel Delay field is
-    # a per-batch override only and is never written back.
+    # it used to persist here as launch_delay, but it now comes from
+    # config.sh (GW2_LAUNCH_DELAY) and is never written back.
     defaults = {"window_placements": {}}
     if SETTINGS_FILE.exists():
         try:
@@ -374,7 +373,7 @@ SETTINGS_OPTIONS = [
      "label": "Max clients", "help": "Max game clients to run at once (queued launches).",
      "section": "Launcher"},
     {"name": "GW2_LAUNCH_DELAY", "kind": "float", "default": "5", "min": 0,
-     "label": "Launch delay (s)", "help": "Seconds between queued launches. The Launch-panel Delay field overrides this for one batch only.",
+     "label": "Launch delay (s)", "help": "Seconds between queued launches. Change it here or in config.sh.",
      "section": "Launcher"},
     {"name": "GW2_DISABLE_WAYLAND_WARNING", "kind": "bool", "default": "0",
      "label": "Hide Wayland warning", "help": "Hide the Wayland/xdotool warning at startup.",
