@@ -128,3 +128,53 @@ def test_load_config_parses_auto_click(tmp_path, monkeypatch):
     config = load_config()
     assert config["GW2_AUTO_CLICK_LOGIN"] is True
     assert "GW2_LOGIN_BUTTON_TEMPLATE" not in config
+
+
+def test_theme_option_present(tmp_path, monkeypatch):
+    # GW2_THEME is a known option: auto-appended to an old config.sh,
+    # rendered in the tail block, and shown in the Settings dialog as
+    # a choice (System / Light / Dark).
+    from gw2_alt_gui.config import SETTINGS_OPTIONS
+
+    names = [name for name, _ in CONFIG_DEFAULTS]
+    assert "GW2_THEME" in names
+    assert "GW2_THEME" in config_mod.CONFIG_TAIL_NAMES
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    opt = by_name["GW2_THEME"]
+    assert opt["kind"] == "choice"
+    assert opt["default"] == "system"
+    assert opt["choices"] == ["system", "light", "dark"]
+    assert opt["labels"] == {"system": "System", "light": "Light", "dark": "Dark"}
+    cfg = tmp_path / "config.sh"
+    cfg.write_text('export GW2_BASE_WINEPREFIX="/some/prefix"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    added = ensure_config_complete()
+    assert "GW2_THEME" in added
+    assert 'export GW2_THEME="system"' in cfg.read_text()
+
+
+def test_load_config_parses_theme(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import load_config
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_THEME="dark"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    assert load_config()["GW2_THEME"] == "dark"
+
+    # An unknown value falls back to "system", never through raw.
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_THEME="blue"\n')
+    assert load_config()["GW2_THEME"] == "system"
+
+    # Absent entirely: the default.
+    cfg.write_text('export GW2_BASE_WINEPREFIX="/some/prefix"\n')
+    assert load_config()["GW2_THEME"] == "system"
+
+
+def test_format_option_value_choice():
+    # A choice formats like any other quoted string value.
+    assert format_option_value({"kind": "choice"}, "dark") == '"dark"'
+    assert format_option_value({"kind": "choice"}, "system") == '"system"'
