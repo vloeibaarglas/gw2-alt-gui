@@ -15,6 +15,45 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## 64e751c — Audit cleanup: anchor window search, apply Wine env options, fix supervisor/queue/grid edge cases, docs + polish (2026-12-01)
+
+Three parallel read-only audits (correctness/bugs/security; code-vs-docs
+consistency; polish/self-containedness), reconciled into one pass.
+The two big finds: the window-name search in placement, activation, and
+grid layout was unanchored, so account `alt` also matched `alt2`/`alt3`
+— all three sites now search `^Guild Wars 2 - <name>$`; and 16
+documented, dialog-editable Wine/Proton options (`WINEESYNC`,
+`WINEFSYNC`, `WINEARCH`, `DXVK_LOG_LEVEL`, and the rest) were written
+to config.sh but never reached the game — `load_config` now dumps them
+and `game_env()` injects them into the Wine environment for the
+supervisor and exclusive runs. Everything else is edge-case work:
+supervisor exits nonzero when config load or both launch attempts fail;
+kill/close validate the pid against /proc cmdline; grid layout errors
+when nothing is arranged and rejects degenerate aspect ratios; the
+Settings dialog no longer silently clamps untouched values; the
+exclusive-run restore keeps the fresh login when the save move fails;
+click verification distinguishes a gone window from a failed xdotool
+read; Unmount overlays refuses a running account; the update worker is
+no longer a daemon thread; stale pid files are detected by liveness;
+Lutris import only copies safe export lines from inside the temp dir;
+`reload_config` assigns only after the launcher builds; flags reject
+`"`, `$`, backticks, and parentheses; Force quit no longer triggers a
+supervisor relaunch; plus the small fixes (`_unquote_shell` backslashes,
+empty XDG vars, `Gw2-64.exe` preferred, lock identity check, the
+"different devices" error, rename/delete residue, bare `--supervisor`,
+`setup_account` staging, `SingleInstanceLock.__enter__`, duplicate
+config lines). Docs: the README table gains `GW2_THEME`, "once per
+launch" becomes "up to 3 clicks", the pre-flight pattern matches
+renamed windows, the xprop bullet, the exclusive-lock quote, the GUI
+numbers (12 px handle, 300 px cap), and the status-bar wording are all
+corrected; dead code (`BUTTON_HEIGHT`, `status_summary`,
+`get_queued_names`) and the unreachable auto-click branch are out;
+LICENSE gains the vloeibaarglas line; "Jerry's" leaves the code
+comments; `.DS_Store` is ignored; and a minimal CI workflow
+(`uv sync --dev`, `ruff check`, `pytest -q`) runs on push.
+`images/grid_layout.png` (4.6 MB) was left alone — no png optimizer in
+the sandbox. 215 tests pass (127 + 88 new), ruff clean.
+
 ## af59381 — Configurable LOG IN retry interval, slim README, standalone framing (2026-12-01)
 
 Three things, one branch (all three touch the README).
