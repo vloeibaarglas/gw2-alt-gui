@@ -88,3 +88,43 @@ def test_ensure_config_complete_keeps_existing_values(tmp_path, monkeypatch):
     monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
     ensure_config_complete()
     assert 'export GW2_MAX_CLIENTS="2"' in cfg.read_text()
+
+
+def test_auto_click_login_options_present(tmp_path, monkeypatch):
+    # The auto-click flag is a known option: it gets auto-appended
+    # to an old config.sh and appears in the Settings dialog (bool
+    # flag). There is no template option anymore — the click is
+    # geometric (fixed offset in the 1120x976 login window).
+    from gw2_alt_gui.config import SETTINGS_OPTIONS
+
+    names = [name for name, _ in CONFIG_DEFAULTS]
+    assert "GW2_AUTO_CLICK_LOGIN" in names
+    assert "GW2_LOGIN_BUTTON_TEMPLATE" not in names
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    assert by_name["GW2_AUTO_CLICK_LOGIN"]["kind"] == "bool"
+    assert by_name["GW2_AUTO_CLICK_LOGIN"]["default"] == "0"
+    assert "GW2_LOGIN_BUTTON_TEMPLATE" not in by_name
+    cfg = tmp_path / "config.sh"
+    cfg.write_text('export GW2_BASE_WINEPREFIX="/some/prefix"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    added = ensure_config_complete()
+    assert "GW2_AUTO_CLICK_LOGIN" in added
+    assert "GW2_LOGIN_BUTTON_TEMPLATE" not in added
+    assert 'export GW2_AUTO_CLICK_LOGIN="0"' in cfg.read_text()
+    assert "GW2_LOGIN_BUTTON_TEMPLATE" not in cfg.read_text()
+
+
+def test_load_config_parses_auto_click(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import load_config
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_AUTO_CLICK_LOGIN="1"\n'
+        # A stale template line from an older config: never read,
+        # harmless — load_config only parses keys it knows.
+        'export GW2_LOGIN_BUTTON_TEMPLATE="/home/user/login-button.png"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    config = load_config()
+    assert config["GW2_AUTO_CLICK_LOGIN"] is True
+    assert "GW2_LOGIN_BUTTON_TEMPLATE" not in config

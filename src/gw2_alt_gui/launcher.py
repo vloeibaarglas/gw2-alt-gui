@@ -61,6 +61,7 @@ class GW2Launcher:
         except (TypeError, ValueError):
             self.grid_screen = 0
         self.grid_ar = str(config.get('GW2_GRID_AR') or "16:9")
+        self.auto_click_login = bool(config.get('GW2_AUTO_CLICK_LOGIN', False))
         self.game_exe = get_game_exe(self.wine_prefix)
         self.gfx_file = f"GFXSettings.{self.game_exe}.xml"
         self.memory_limit_cmd = build_memory_limit_cmd(config)
