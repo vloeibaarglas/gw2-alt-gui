@@ -9,7 +9,10 @@ fixed, with a separate shade for dark and light backgrounds.
 
 Inputs (QLineEdit, QSpinBox, QComboBox, QCheckBox) are deliberately left
 native: styling their box model through QSS makes Qt drop the native
-arrows and indicators.
+arrows and indicators. The one exception is QLineEdit, which has no
+arrows or indicators to lose: it IS styled (background + text colour),
+because an unstyled line edit keeps the desktop palette's colours and
+goes unreadable whenever the app forces the opposite scheme.
 """
 from string import Template
 
@@ -81,6 +84,10 @@ class Theme:
                         else _mix(window, QColor('white'), 0.65))
         self.hover = _mix(window, text, 0.08)
         self.pressed = _mix(window, text, 0.14)
+        # Text inputs get a real background: white on light schemes
+        # (the Filter input must read white), the card surface on
+        # dark ones.
+        self.input_bg = (QColor("white") if not self.dark else self.surface)
         self.border = _mix(window, text, 0.16)
         self.border_strong = _mix(window, text, 0.30)
         self.border_soft = _mix(window, text, 0.08)
@@ -119,23 +126,40 @@ class Theme:
             border_soft=t.border_soft.name(), muted=t.muted.name(),
             disabled=t.disabled.name(), green=t.green.name(),
             green_hover=t.green_hover.name(), green_dim=t.green_dim.name(),
+            input_bg=t.input_bg.name(),
             red=t.red.name(), red_border=_rgba(t.red, 45),
             red_soft=_rgba(t.red, 14), link=t.link.name(),
             selection=_rgba(t.selection, 28),
-            selection_hover=_rgba(t.selection, 36),
             amber=t.amber.name(),
         )
 
 
 _QSS = """
-QMainWindow, QDialog { background: $bg; }
+QMainWindow, QDialog { background: $bg; color: $text; }
 
 /* --- menu bar --------------------------------------------------- */
-QMenuBar { background: transparent; padding: 4px 10px 0 10px; }
-QMenuBar::item { background: transparent; padding: 6px 12px; border-radius: 6px; }
+/* The bar itself draws no background of its own, so without an
+   explicit colour its text comes from the application palette — white
+   on a dark desktop — and goes unreadable on a forced-light
+   background. Same for the dropdown menus, which get no rule at all
+   unless stated here. */
+QMenuBar { background: transparent; color: $text; padding: 4px 10px 0 10px; }
+QMenuBar::item { background: transparent; color: $text; padding: 6px 12px; border-radius: 6px; }
 QMenuBar::item:selected, QMenuBar::item:pressed { background: $hover; }
+QMenu {
+    background: $surface; color: $text; border: 1px solid $border;
+    border-radius: 8px; padding: 4px;
+}
+QMenu::item { background: transparent; color: $text; padding: 6px 14px; border-radius: 6px; }
+QMenu::item:selected { background: $selection; }
+QMenu::separator { background: $border_soft; height: 1px; margin: 4px 8px; }
 
 /* --- text roles -------------------------------------------------- */
+/* Plain labels carry no objectName, so without this they too fall
+   back to the palette's text colour — the "Accounts" title and the
+   Settings dialog's row labels. The ID rules below still win for
+   their roles (ID selectors beat type selectors). */
+QLabel { color: $text; }
 QLabel#muted, QLabel#hint { color: $muted; }
 QLabel#section { color: $muted; font-weight: 600; }
 QLabel#badge {
@@ -166,9 +190,20 @@ QHeaderView::section {
 
 /* --- log view ---------------------------------------------------- */
 QTextEdit#log {
-    background: $surface; border: 1px solid $border; border-radius: 10px;
-    padding: 8px;
+    background: $surface; color: $text; border: 1px solid $border;
+    border-radius: 10px; padding: 8px;
 }
+
+/* --- text inputs ------------------------------------------------- */
+/* QLineEdit only: it has no arrows or indicators to lose, unlike
+   QComboBox/QSpinBox, which stay native. Without this the Filter
+   input (and the dialog's text fields) keep the desktop palette's
+   dark background under a forced-light theme. */
+QLineEdit {
+    background: $input_bg; color: $text; border: 1px solid $border;
+    border-radius: 8px; padding: 0 8px;
+}
+QLineEdit:focus { border-color: $border_strong; }
 
 /* --- splitter: invisible gutter, still draggable ------------------ */
 QSplitter::handle { background: transparent; }
