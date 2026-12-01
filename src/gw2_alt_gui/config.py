@@ -499,6 +499,13 @@ def format_option_value(opt, value):
     Returns "" to mean 'clear this option' (see update_config_file_values)."""
     kind = opt["kind"]
     if kind == "bool":
+        # Plain values arrive as the strings "1"/"0" (dialog _read_row and
+        # read_config_file_values both return strings), and "0" is truthy
+        # in Python — a bare `if value` would format every bool as "1",
+        # so unchecking a checkbox recorded no change. Interpret the
+        # string explicitly; real bools still work via truthiness.
+        if isinstance(value, str):
+            return "1" if value.strip().lower() in ("1", "true", "yes", "on") else "0"
         return "1" if value else "0"
     if kind == "flags":
         inner = value.strip()
