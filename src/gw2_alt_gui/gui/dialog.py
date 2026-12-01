@@ -181,6 +181,14 @@ class SettingsDialog(QDialog):
             w.addItems(AR_CHOICES)
             w.setCurrentText(cur)
             w.setFixedWidth(AR_WIDTH)
+        elif kind == "choice":
+            # Fixed set of values; the display label is shown, the
+            # value itself is what gets written to config.sh.
+            w = QComboBox()
+            for value in opt["choices"]:
+                w.addItem(opt.get("labels", {}).get(value, value), value)
+            w.setCurrentIndex(max(0, w.findData(cur)))
+            w.setFixedWidth(AR_WIDTH)
         else:
             disp = cur
             if kind == "flags" and disp.startswith("(") and disp.endswith(")"):
@@ -232,6 +240,8 @@ class SettingsDialog(QDialog):
             return str(w.value())
         if kind == "ar":
             return w.currentText().strip()
+        if kind == "choice":
+            return w.currentData()
         return w.text()
 
     def _formatted(self, opt, value):
@@ -255,6 +265,10 @@ class SettingsDialog(QDialog):
             new = self._read_row(opt)
             if opt["kind"] == "ar" and new and not re.match(r"^\d+:\d+$", new):
                 errors.append(f"{opt['label']}: aspect ratio must look like 16:9")
+                continue
+            if opt["kind"] == "choice" and new not in opt["choices"]:
+                errors.append(f"{opt['label']}: must be one of "
+                              f"{', '.join(opt['choices'])}")
                 continue
             if opt["kind"] == "flags" and (";" in new or "\n" in new):
                 errors.append(f"{opt['label']}: flags must not contain ';' or newlines")

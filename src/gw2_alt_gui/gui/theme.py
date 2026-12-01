@@ -2,8 +2,10 @@
 
 Every neutral colour is mixed from the application palette, so the
 launcher follows the desktop's light or dark scheme instead of forcing
-its own. Only the accents (green / amber / blue / red) are fixed, with a
-separate shade for dark and light backgrounds.
+its own — unless a scheme is forced (View → Theme, GW2_THEME in
+config.sh): "light" / "dark" base the neutrals on a fixed light / dark
+palette instead. Only the accents (green / amber / blue / red) are
+fixed, with a separate shade for dark and light backgrounds.
 
 Inputs (QLineEdit, QSpinBox, QComboBox, QCheckBox) are deliberately left
 native: styling their box model through QSS makes Qt drop the native
@@ -13,6 +15,13 @@ from string import Template
 
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
+
+from ..constants import (
+    THEME_DARK,
+    THEME_LIGHT,
+    THEME_SYSTEM,
+    normalize_theme_scheme,
+)
 
 
 def _mix(a, b, t):
@@ -47,10 +56,22 @@ def state_key(status):
 
 
 class Theme:
-    def __init__(self, palette=None):
-        pal = palette or QApplication.palette()
-        window = pal.color(QPalette.Window)
-        text = pal.color(QPalette.WindowText)
+    def __init__(self, palette=None, scheme=THEME_SYSTEM):
+        self.scheme = normalize_theme_scheme(scheme)
+        if self.scheme == THEME_LIGHT:
+            # Fixed light base (Breeze light window/text); the
+            # application palette is ignored.
+            window, text = QColor("#eff0f1"), QColor("#232627")
+            highlight = QColor("#3daee9")
+        elif self.scheme == THEME_DARK:
+            # Fixed dark base (Breeze dark window/text).
+            window, text = QColor("#31363b"), QColor("#fcfcfc")
+            highlight = QColor("#3daee9")
+        else:
+            pal = palette or QApplication.palette()
+            window = pal.color(QPalette.Window)
+            text = pal.color(QPalette.WindowText)
+            highlight = pal.color(QPalette.Highlight)
         self.dark = window.lightness() < 128
 
         self.bg = window
@@ -65,7 +86,7 @@ class Theme:
         self.border_soft = _mix(window, text, 0.08)
         self.muted = _mix(window, text, 0.60)
         self.disabled = _mix(window, text, 0.35)
-        self.selection = pal.color(QPalette.Highlight)
+        self.selection = highlight
 
         if self.dark:
             self.green, self.green_hover = QColor("#1f9d55"), QColor("#26b866")

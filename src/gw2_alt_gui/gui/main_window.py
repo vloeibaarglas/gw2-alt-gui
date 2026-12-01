@@ -16,7 +16,7 @@ import os
 import threading
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -42,7 +42,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import load_config, load_settings, save_settings
+from ..config import (
+    load_config,
+    load_settings,
+    save_settings,
+    update_config_file_values,
+)
+from ..constants import (
+    THEME_LABELS,
+    THEME_SCHEMES,
+    normalize_theme_scheme,
+)
 from ..events import clear_event_log, get_event_log_text, log_event
 from ..launcher import GW2Launcher
 from ..placement import (
@@ -185,7 +195,9 @@ class GW2Window(QMainWindow):
         self.log_text = None
         self.settings_dialog = None
 
-        self.theme = Theme()
+        self.theme_scheme = normalize_theme_scheme(
+            config.get("GW2_THEME", "system"))
+        self.theme = Theme(scheme=self.theme_scheme)
         self.setStyleSheet(self.theme.stylesheet())
 
         self._build_menu()
@@ -241,22 +253,97 @@ class GW2Window(QMainWindow):
     # UI construction
     # ------------------------------------------------------------------
     def _build_menu(self):
-        # Same menus and handlers as before: Account | Placement |
-        # Config | View. No keyboard shortcuts.
+        # Accounts | Layout | Settings | View. No keyboard shortcuts.
+        # Every item calls an existing handler (or a footer quick-select
+        # slot); nothing from the old menus was dropped, only moved:
+        #   Account: Add/Rename/Delete      -> Accounts
+        #   Placement: Capture/Clear        -> Layout (Save/Reset window position)
+        #   Config: Settings/Edit Config    -> Settings (Settings… / Open config.sh)
+        #   View: Refresh/Log               -> View (Refresh / Event log)
+        # New here: Accounts select-all/running/clear (same slots as the
+        # footer quick-selects), Layout > Grid layout (sidebar button),
+        # View > Filter accounts (focuses the header filter box) and
+        # View > Theme (colour scheme, radio group).
         menubar = self.menuBar()
-        menu_account = menubar.addMenu("Account")
-        menu_account.addAction("Add Account", lambda: self.add_account())
-        menu_account.addAction("Rename", lambda: self.rename_account())
-        menu_account.addAction("Delete", lambda: self.delete_account())
-        menu_place = menubar.addMenu("Placement")
-        menu_place.addAction("Capture Placement", lambda: self.capture_placement())
-        menu_place.addAction("Clear Placement", lambda: self.clear_placement())
-        menu_config = menubar.addMenu("Config")
-        menu_config.addAction("Settings", lambda: self.show_settings_dialog())
-        menu_config.addAction("Edit Config", lambda: self.edit_config())
+
+        menu_accounts = menubar.addMenu("Accounts")
+        menu_accounts.addAction("Add account…", lambda: self.add_account())
+        menu_accounts.addAction("Rename…", lambda: self.rename_account())
+        menu_accounts.addAction("Delete…", lambda: self.delete_account())
+        menu_accounts.addSeparator()
+        menu_accounts.addAction("Select all", self.select_all)
+        menu_accounts.addAction("Select running", self.select_running)
+        menu_accounts.addAction("Clear selection", self.tree_clear_selection)
+
+        menu_layout = menubar.addMenu("Layout")
+        menu_layout.addAction("Save window position", lambda: self.capture_placement())
+        menu_layout.addAction("Reset window position", lambda: self.clear_placement())
+        menu_layout.addSeparator()
+        menu_layout.addAction("Grid layout", self.arrange_grid)
+
+        menu_settings = menubar.addMenu("Settings")
+        menu_settings.addAction("Settings…", lambda: self.show_settings_dialog())
+        menu_settings.addAction("Open config.sh", lambda: self.edit_config())
+
         menu_view = menubar.addMenu("View")
         menu_view.addAction("Refresh", lambda: self.refresh_list())
-        menu_view.addAction("Log", lambda: self.show_log_window())
+        menu_view.addAction("Event log", lambda: self.show_log_window())
+        menu_view.addAction("Filter accounts", self.focus_filter)
+        menu_view.addSeparator()
+        self.theme_menu = menu_view.addMenu("Theme")
+        self.theme_group = QActionGroup(self)
+        self.theme_group.setExclusive(True)
+        self.theme_actions = {}
+        for scheme in THEME_SCHEMES:
+            action = QAction(THEME_LABELS[scheme], self.theme_group)
+            action.setCheckable(True)
+            action.setChecked(scheme == self.theme_scheme)
+            action.triggered.connect(
+                lambda checked, s=scheme: self.set_theme(s))
+            self.theme_menu.addAction(action)
+            self.theme_actions[scheme] = action
+
+    def focus_filter(self):
+        """Put keyboard focus in the header filter box and select its
+        text, so typing replaces it."""
+        self.filter_edit.setFocus()
+        self.filter_edit.selectAll()
+
+    def set_theme(self, scheme):
+        """Persist the colour scheme and apply it live. Selecting the
+        already-active scheme is a no-op."""
+        scheme = normalize_theme_scheme(scheme)
+        if scheme == self.theme_scheme:
+            self._sync_theme_menu()
+            return
+        changed = update_config_file_values({"GW2_THEME": scheme})
+        if changed:
+            self.config["GW2_THEME"] = scheme
+            log_event(f"Theme changed: {scheme}")
+        self.apply_theme(scheme)
+        self._sync_theme_menu()
+
+    def apply_theme(self, scheme):
+        """Rebuild the theme for `scheme` and re-apply it to the window,
+        the list delegate, and any open dialogs, then re-render."""
+        self.theme_scheme = scheme
+        self.theme = Theme(scheme=scheme)
+        sheet = self.theme.stylesheet()
+        self.setStyleSheet(sheet)
+        delegate = self.tree.itemDelegate()
+        if delegate is not None:
+            delegate.theme = self.theme
+        if self.settings_dialog is not None:
+            self.settings_dialog.setStyleSheet(sheet)
+        if self.log_window is not None:
+            self.log_window.setStyleSheet(sheet)
+        self.tree.viewport().update()
+        self.poll_status()
+
+    def _sync_theme_menu(self):
+        """Exactly one Theme action checked: the current scheme."""
+        for scheme, action in self.theme_actions.items():
+            action.setChecked(scheme == self.theme_scheme)
 
     def _build_list_panel(self):
         panel = QWidget()
@@ -562,7 +649,9 @@ class GW2Window(QMainWindow):
         file is the source of truth; if the new launcher cannot be
         built (e.g. the data dir moved to another device), the old
         one is kept and a warning is printed. Returns True when the
-        in-memory launcher was rebuilt."""
+        in-memory launcher was rebuilt. A theme change saved from the
+        Settings dialog is applied live here too (same as View → Theme)."""
+        old_scheme = self.theme_scheme
         config = load_config()
         if not config:
             return False
@@ -575,6 +664,10 @@ class GW2Window(QMainWindow):
                   f"be set up ({e}); next launch still uses the new config.")
             return False
         self.launcher = launcher
+        new_scheme = normalize_theme_scheme(config.get("GW2_THEME", "system"))
+        if new_scheme != old_scheme:
+            self.apply_theme(new_scheme)
+            self._sync_theme_menu()
         return True
 
     def show_settings_dialog(self):

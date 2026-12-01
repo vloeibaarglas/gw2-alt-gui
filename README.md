@@ -62,7 +62,7 @@ On first launch the launcher creates `~/.config/gw2alts/config.sh`.
   `GW2_BASE_WINEPREFIX` at the Lutris prefix.
 * **Otherwise** it writes a blank template and opens it for editing. Set
   `GW2_BASE_WINEPREFIX` to the Wine prefix containing the Guild Wars 2
-  install, then relaunch. (Or use Config → Settings — see below.)
+  install, then relaunch. (Or use Settings → Settings… — see below.)
 
 `config.sh` is the single source of truth for settings. Missing known
 options are appended with their defaults on startup (under an
@@ -71,7 +71,7 @@ working; existing values — even non-default ones — are never overwritten.
 
 ## Configuration
 
-All settings live in `config.sh`. The Settings dialog (Config → Settings)
+All settings live in `config.sh`. The Settings dialog (Settings → Settings…)
 edits the same file — one row per option — and applies changes to the
 running launcher without a restart.
 
@@ -131,7 +131,7 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
 * **Run:** Select multiple accounts and click **Run (Launch)**. Launches
   are queued: at most `GW2_MAX_CLIENTS` game clients run at once, with
   `GW2_LAUNCH_DELAY` seconds between starts (set it in `config.sh` or via
-  Config → Settings). Accounts
+  Settings → Settings…). Accounts
   already queued or running are skipped; **Stop Queue** clears pending
   launches and leaves running games alone. Queued accounts show "Queued"
   in the list.
@@ -139,14 +139,14 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   their windows in a grid on the configured screen (`GW2_GRID_SCREEN` /
   `GW2_GRID_AR`).
 * **Per-account placement:** With an account's game window arranged where
-  you want it, select it and use Placement → Capture Placement. Every later
-  launch restores that position/size (Windowed mode only). Placement →
-  Clear Placement removes it.
+  you want it, select it and use Layout → Save window position. Every later
+  launch restores that position/size (Windowed mode only). Layout →
+  Reset window position removes it.
 * **Last Launched:** The account list shows when each account was last
   launched ("1 hour ago", "2 days ago", or "Never"). Hover the row for
   the exact date and time. Only a confirmed running game window
   counts — Configure and spawn-only launches do not.
-* **Event Log:** View → Log opens a live, scrollable log window with
+* **Event Log:** View → Event log opens a live, scrollable log window with
   timestamped events — launches, supervisor exits, close/kill/cleanup,
   configure, update, add/rename/delete, grid layout, queue events.
   In-memory only; it clears when the launcher closes.
@@ -155,6 +155,10 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   mounted. The status bar shows "N accounts · M running · K queued" plus
   the selected account's saved placement. Double-click an account to bring
   its game window forward.
+* **Theme:** View → Theme switches the colour scheme between System
+  (follow the desktop), Light, and Dark. It applies immediately and is
+  stored as `GW2_THEME` in `config.sh`; the same choice is in
+  Settings → Settings… under Theme.
 * **Maintenance:** Update game files runs the updater (`-image`) per
   account; Close window asks the game windows to close; Force quit kills
   the clients; Unmount overlays kills the overlay wineserver and unmounts.

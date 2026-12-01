@@ -11,6 +11,22 @@ DEBUG = False
 
 BUTTON_HEIGHT = 30
 
+# Colour scheme for the GUI (View → Theme; GW2_THEME in config.sh).
+# Kept here (Qt-free) so config.py and the tests can use it without
+# importing Qt.
+THEME_SYSTEM = "system"
+THEME_LIGHT = "light"
+THEME_DARK = "dark"
+THEME_SCHEMES = (THEME_SYSTEM, THEME_LIGHT, THEME_DARK)
+THEME_LABELS = {THEME_SYSTEM: "System", THEME_LIGHT: "Light", THEME_DARK: "Dark"}
+
+
+def normalize_theme_scheme(value):
+    """Anything that is not a known scheme falls back to "system"."""
+    if isinstance(value, str) and value.strip().lower() in THEME_SCHEMES:
+        return value.strip().lower()
+    return THEME_SYSTEM
+
 HOME = Path.home()
 
 XDG_CACHE = Path(os.environ.get('XDG_CACHE_HOME', HOME / '.cache'))

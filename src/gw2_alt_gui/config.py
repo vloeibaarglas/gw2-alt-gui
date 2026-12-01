@@ -17,6 +17,7 @@ from .constants import (
     DEFAULT_DATA_DIR,
     DEFAULT_RUNTIME_DIR,
     SETTINGS_FILE,
+    THEME_SCHEMES,
 )
 from .proc import check_output_cmd
 
@@ -41,6 +42,7 @@ CONFIG_DEFAULTS = [
     ("GW2_GRID_SCREEN", '"0"'),
     ("GW2_GRID_AR", '"16:9"'),
     ("GW2_AUTO_CLICK_LOGIN", '"0"'),
+    ("GW2_THEME", '"system"'),
 ]
 CONFIG_TAIL_NAMES = (
     "GW2_MAX_CLIENTS",
@@ -49,6 +51,7 @@ CONFIG_TAIL_NAMES = (
     "GW2_GRID_SCREEN",
     "GW2_GRID_AR",
     "GW2_AUTO_CLICK_LOGIN",
+    "GW2_THEME",
 )
 # The options rendered as the tail block of every generated config.sh.
 # Their values come from CONFIG_DEFAULTS above — there is no second list.
@@ -60,6 +63,7 @@ CONFIG_DEFAULT_COMMENTS = {
     "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
     "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to click the LOG IN button once per launch (fixed offset in the 1120x976 login window).',
+    "GW2_THEME": 'Colour scheme: "system" follows the desktop, "light" / "dark" force it.',
 }
 
 def _config_tail_lines():
@@ -263,6 +267,7 @@ def load_config():
     echo "CONF_GRIDSCREEN::$GW2_GRID_SCREEN"
     echo "CONF_GRIDAR::$GW2_GRID_AR"
     echo "CONF_AUTOCLICK::$GW2_AUTO_CLICK_LOGIN"
+    echo "CONF_THEME::$GW2_THEME"
     # Handle Flags Array
     if [[ ! "$(declare -p GW2_FLAGS 2>/dev/null)" =~ "declare -a" ]]; then
         read -ra GW2_FLAGS <<< "$GW2_FLAGS"
@@ -292,6 +297,7 @@ def load_config():
         'GW2_GRID_SCREEN': 0,
         'GW2_GRID_AR': "16:9",
         'GW2_AUTO_CLICK_LOGIN': False,
+        'GW2_THEME': 'system',
         'GW2_FLAGS': [],
     }
 
@@ -326,6 +332,12 @@ def load_config():
             config['GW2_GRID_AR'] = val.strip()
         elif key == 'CONF_AUTOCLICK':
             config['GW2_AUTO_CLICK_LOGIN'] = val.strip() == '1'
+        elif key == 'CONF_THEME':
+            # Anything that is not a known scheme falls back to
+            # "system" (see normalize_theme_scheme in constants).
+            config['GW2_THEME'] = (val.strip().lower()
+                                   if val.strip().lower() in THEME_SCHEMES
+                                   else "system")
         elif key == 'CONF_FLAG': config['GW2_FLAGS'].append(val)
 
     return config
@@ -385,6 +397,11 @@ SETTINGS_OPTIONS = [
     {"name": "GW2_DISABLE_WAYLAND_WARNING", "kind": "bool", "default": "0",
      "label": "Hide Wayland warning", "help": "Hide the Wayland/xdotool warning at startup.",
      "section": "Launcher", "restart": True},
+    {"name": "GW2_THEME", "kind": "choice", "default": "system",
+     "choices": ["system", "light", "dark"],
+     "labels": {"system": "System", "light": "Light", "dark": "Dark"},
+     "label": "Theme", "help": "Colour scheme: follow the desktop (System) or force Light / Dark. Applies immediately; same as View → Theme.",
+     "section": "Launcher"},
     {"name": "GW2_AUTO_CLICK_LOGIN", "kind": "bool", "default": "0",
      "label": "Auto-click LOG IN", "help": "Click the LOG IN button once per launch (fixed offset in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
      "section": "Launcher"},
