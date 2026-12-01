@@ -1,0 +1,533 @@
+"""LOG IN auto-click: geometric click (no display, no game).
+
+The click is window origin + a measured fixed offset into the
+1120x976 login window — no screenshot, no template matching. These
+tests drive attempt_login_click / maybe_click_login with stubbed-out
+xdotool (a fake clock stands in for time.sleep / time.monotonic, so
+the 15 s verification window runs instantly)."""
+import inspect
+import types
+
+import gw2_alt_gui.login_click as lc
+from gw2_alt_gui.login_click import (
+    CLICK_SETTLE_SECS,
+    CLICK_VERIFY_TIMEOUT_SECS,
+    LOGIN_BUTTON_OFFSET_FRAC,
+    LOGIN_CLICK_TIMEOUT_SECS,
+    LOGIN_WINDOW_HEIGHT,
+    LOGIN_WINDOW_WIDTH,
+    MAX_CLICKS_PER_LAUNCH,
+    LoginClickState,
+    attempt_login_click,
+    auto_click_config,
+    click_point,
+    is_login_size,
+    maybe_click_login,
+)
+
+
+# --- the measured offset ---
+
+def test_button_offset_fractions_reproduce_the_measured_centre():
+    """The offset is fractional, from the measured white LOG IN text
+    centre (122, 584) in the 1120x976 captures: x = 122/1120,
+    y = 584/976. The orange button face maps to (129.5, 585) in the
+    same coordinates — the two agree within 8 px — and the face
+    spans x 61-198, y 568-602, so the reproduced point sits inside
+    it."""
+    assert LOGIN_BUTTON_OFFSET_FRAC == (122 / 1120, 584 / 976)
+    assert LOGIN_WINDOW_WIDTH == 1120
+    assert LOGIN_WINDOW_HEIGHT == 976
+    point = click_point({"x": 0, "y": 0, "width": 1120, "height": 976})
+    assert point == (122, 584)
+    face = (61, 198, 568, 602)  # x0, x1, y0, y1, window coords
+    assert face[0] <= point[0] <= face[1]
+    assert face[2] <= point[1] <= face[3]
+    assert abs(point[0] - 129.5) <= 10
+    assert abs(point[1] - 585) <= 10
+
+
+def test_click_point_is_origin_plus_fractional_offset():
+    assert click_point({"x": 1440, "y": 777, "width": 1120,
+                        "height": 976}) == (1562, 1361)
+    assert click_point({"x": 0, "y": 0, "width": 1120,
+                        "height": 976}) == (122, 584)
+
+
+def test_is_login_size():
+    assert is_login_size({"x": 0, "y": 0, "width": 1120, "height": 976})
+    # The 8 px tolerance xdotool geometry has always carried.
+    assert is_login_size({"x": 0, "y": 0, "width": 1115, "height": 976})
+    assert is_login_size({"x": 0, "y": 0, "width": 1120, "height": 970})
+    assert not is_login_size({"x": 0, "y": 0, "width": 1100, "height": 976})
+    assert not is_login_size({"x": 0, "y": 0, "width": 1120, "height": 900})
+    assert not is_login_size({"x": 0, "y": 0, "width": 1920, "height": 1080})
+    assert not is_login_size(None)
+
+
+# --- click state (unchanged semantics) ---
+
+def test_login_click_state_once_only():
+    state = LoginClickState(deadline_mono=1000.0)
+    assert state.should_attempt(100.0)
+    state.mark_clicked()
+    assert not state.should_attempt(101.0)
+
+
+def test_login_click_state_timeout():
+    # The deadline counts from first ACTIVATION, not from first
+    # sighting: a state whose window never became active never
+    # expires, however far past its nominal deadline it is.
+    state = LoginClickState(deadline_mono=1000.0)
+    assert not state.expired(999.0)
+    assert not state.expired(5000.0)
+    assert state.should_attempt(5000.0)
+    # First activation anchors the deadline: activated at 900, the
+    # 120 s window runs to 1020.
+    state.note_activated(900.0)
+    assert not state.expired(1019.0)
+    assert state.expired(1020.0)
+    assert not state.should_attempt(1020.0)
+    # Anchoring happens once: a second activation does not extend it.
+    state.note_activated(1000.0)
+    assert state.expired(1020.0)
+
+
+def test_login_click_state_activation_cooldown():
+    state = LoginClickState(deadline_mono=1000.0)
+    assert state.can_activate(100.0)
+    state.note_activate(100.0)
+    assert not state.can_activate(115.0)
+    assert not state.can_activate(129.0)
+    assert state.can_activate(130.0)
+
+
+def test_login_click_state_click_budget():
+    state = LoginClickState(deadline_mono=1000.0)
+    assert state.clicks == 0
+    assert not state.note_click_missed()
+    assert not state.note_click_missed()
+    assert state.clicks == 2
+    assert state.note_click_missed()
+    assert state.clicks == 3
+
+
+def test_login_click_state_min_interval():
+    state = LoginClickState(deadline_mono=1000.0)
+    assert state.should_attempt(100.0)
+    state.note_attempt(100.0)
+    assert not state.should_attempt(105.0)
+    assert state.should_attempt(116.0)
+
+
+# --- config gate ---
+
+def _fake_launcher(**overrides):
+    launcher = types.SimpleNamespace(auto_click_login=False)
+    for key, value in overrides.items():
+        setattr(launcher, key, value)
+    return launcher
+
+
+def test_auto_click_config_flag_off():
+    ok, reason = auto_click_config(_fake_launcher())
+    assert not ok
+    assert "off" in reason
+
+
+def test_auto_click_config_flag_on():
+    # Flag on is all it takes now: no template to resolve, no
+    # screenshot tool to require.
+    ok, reason = auto_click_config(_fake_launcher(auto_click_login=True))
+    assert ok
+    assert reason == ""
+
+
+# --- click orchestration with stubbed xdotool ---
+
+class _FakeRun:
+    """Stand-in for subprocess.run: records commands."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        return types.SimpleNamespace(returncode=0)
+
+
+class _FakeClock:
+    """time.sleep / time.monotonic with a clock that only advances
+    when slept, so the 15 s verification window runs instantly."""
+
+    def __init__(self, start=1000.0):
+        self.now = start
+        self.slept = []
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+def _stub_clock(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(lc.time, "sleep", clock.sleep)
+    monkeypatch.setattr(lc.time, "monotonic", clock.monotonic)
+    return clock
+
+
+def _stub_xdotool(monkeypatch, fake_run, geometries, active_wid="12345"):
+    """getwindowgeometry yields `geometries` in order (the last one
+    repeats), so a test can move the window between reads or resize
+    it after the click. getmouselocation / getactivewindow are
+    fixed."""
+    calls = {"n": 0}
+
+    def fake_check_output(cmd, **kwargs):
+        if cmd[:2] == ["xdotool", "getmouselocation"]:
+            return "X=10\nY=20\nSCREEN=0\nWINDOW=99\n"
+        if cmd[:2] == ["xdotool", "getwindowgeometry"]:
+            idx = min(calls["n"], len(geometries) - 1)
+            calls["n"] += 1
+            x, y, w, h = geometries[idx]
+            return f"X={x}\nY={y}\nWIDTH={w}\nHEIGHT={h}\nSCREEN=0\n"
+        if cmd[:2] == ["xdotool", "getactivewindow"]:
+            return active_wid
+        raise AssertionError(f"unexpected xdotool call: {cmd}")
+
+    # xdotool does not exist in this sandbox; the fake run stands
+    # in for it. The click issues no screenshot command.
+    monkeypatch.setattr(
+        lc.shutil, "which",
+        lambda name: f"/usr/bin/{name}" if name == "xdotool" else None)
+    monkeypatch.setattr(lc, "run_cmd", fake_run)
+    monkeypatch.setattr(lc, "check_output_cmd", fake_check_output)
+
+
+def _click_calls(fake_run):
+    """(mousemove targets, clicks) recorded."""
+    moves = [c for c in fake_run.calls if c[:2] == ["xdotool", "mousemove"]]
+    clicks = [c for c in fake_run.calls if c[:2] == ["xdotool", "click"]]
+    return moves, clicks
+
+
+LOGIN_GEOM = (100, 50, 1120, 976)
+LEFT_GEOM = (100, 50, 1600, 900)
+
+
+def test_attempt_click_happy_path(monkeypatch):
+    # Geometry: login size for the check + re-read, then resized
+    # after the click (login accepted, game takes over).
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run,
+                  [LOGIN_GEOM, LOGIN_GEOM, LEFT_GEOM])
+    clock = _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert clicked
+    assert confirmed
+    assert "clicked at (222, 634)" in reason
+    # The reason names the geometry the click was derived from.
+    assert "[window 1120x976+100+50]" in reason
+    assert "1600x900" in reason
+    moves, clicks = _click_calls(fake_run)
+    # Move to the button (geometry origin 100,50 + offset 130,585),
+    # then click, then the pointer restored to (10, 20).
+    assert ["xdotool", "mousemove", "--sync", "222", "634"] in moves
+    assert ["xdotool", "click", "1"] in clicks
+    assert moves[-1] == ["xdotool", "mousemove", "10", "20"]
+    # No screenshot tool anywhere in the click path.
+    assert not any(c[0] == "import" for c in fake_run.calls)
+    # The verification waited the settle, then polled the size.
+    assert CLICK_SETTLE_SECS in clock.slept
+
+
+def test_attempt_no_click_when_window_not_login_size(monkeypatch):
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run, [(100, 50, 1920, 1080)])
+    _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert not clicked
+    assert not confirmed
+    assert "1920x1080" in reason
+    assert "not the 1120x976 login window" in reason
+    _, clicks = _click_calls(fake_run)
+    assert clicks == []
+
+
+def test_attempt_skips_when_window_not_active(monkeypatch):
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run, [LOGIN_GEOM], active_wid="99999")
+    _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert not clicked
+    assert not confirmed
+    assert "did not become active" in reason
+    _, clicks = _click_calls(fake_run)
+    assert clicks == []
+    # Activation is requested ONCE, then the active state is polled:
+    # re-issuing windowactivate is what re-rings the desktop's
+    # attention bell, so a refused activation must not hammer it.
+    activates = [c for c in fake_run.calls
+                 if c[:2] == ["xdotool", "windowactivate"]]
+    assert len(activates) == 1
+
+
+def test_attempt_click_still_login_size_is_not_terminal(monkeypatch):
+    # The window never leaves the login size: the click happened,
+    # but verification still sees it. That is (True, False) — a
+    # retry, not a success and not a terminal failure.
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run, [LOGIN_GEOM])
+    clock = _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert clicked
+    assert not confirmed
+    assert "clicked at (222, 634)" in reason
+    assert "still the 1120x976 login window" in reason
+    assert "[window 1120x976+100+50]" in reason
+    # The verification waited the settle, then polled the size for
+    # the whole window (not a single 1 s check).
+    assert CLICK_SETTLE_SECS in clock.slept
+    assert clock.slept.count(1.0) >= CLICK_VERIFY_TIMEOUT_SECS - 4
+    _, clicks = _click_calls(fake_run)
+    assert clicks == [["xdotool", "click", "1"]]
+
+
+def test_activation_skipped_when_already_active(monkeypatch):
+    # The window is already active: windowactivate must not be issued
+    # at all — a refused request is what rings the desktop's
+    # attention bell, and an already-active window needs no request.
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run,
+                  [LOGIN_GEOM, LOGIN_GEOM, LEFT_GEOM])
+    _stub_clock(monkeypatch)
+    clicked, confirmed, _ = attempt_login_click("12345")
+    assert clicked and confirmed
+    activates = [c for c in fake_run.calls
+                 if c[:2] == ["xdotool", "windowactivate"]]
+    assert activates == []
+
+
+def test_activation_cooldown_across_attempts(monkeypatch):
+    # The window never becomes active: the first attempt issues one
+    # windowactivate; a second attempt moments later must NOT issue
+    # another (rate limit), it just reports waiting.
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run, [LOGIN_GEOM], active_wid="99999")
+    _stub_clock(monkeypatch)
+    state = LoginClickState(deadline_mono=100000.0)
+    clicked, confirmed, reason = attempt_login_click("12345", state)
+    assert not clicked
+    assert "did not become active" in reason
+    clicked, confirmed, reason = attempt_login_click("12345", state)
+    assert not clicked
+    assert "waiting before re-activating" in reason
+    activates = [c for c in fake_run.calls
+                 if c[:2] == ["xdotool", "windowactivate"]]
+    assert len(activates) == 1
+
+
+def test_attempt_aborts_when_window_moves(monkeypatch):
+    # Geometry changes between the check and the re-read right
+    # before the click: the offset no longer maps to the screen, so
+    # no click happens from the stale coordinates.
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run,
+                  [(100, 50, 1120, 976), (300, 60, 1120, 976)])
+    _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert not clicked
+    assert not confirmed
+    assert "window moved during match" in reason
+    assert "1120x976+100+50" in reason
+    assert "1120x976+300+60" in reason
+    moves, clicks = _click_calls(fake_run)
+    assert clicks == []
+    # No move to the button at all — only the pointer restore.
+    assert moves == [["xdotool", "mousemove", "10", "20"]]
+
+
+def test_moved_window_between_attempts_changes_click_point(monkeypatch):
+    # Two attempts, window at a different place each time: the click
+    # point must follow the FRESH geometry, not the first attempt's.
+    _stub_clock(monkeypatch)
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run,
+                  [LOGIN_GEOM, LOGIN_GEOM, LEFT_GEOM])
+    clicked, confirmed, _ = attempt_login_click("12345")
+    assert clicked and confirmed
+    moves, _ = _click_calls(fake_run)
+    assert ["xdotool", "mousemove", "--sync", "222", "634"] in moves
+
+    moved = (200, 60, 1120, 976)
+    moved_left = (200, 60, 1600, 900)
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run,
+                  [moved, moved, moved_left])
+    clicked, confirmed, _ = attempt_login_click("12345")
+    assert clicked and confirmed
+    moves, _ = _click_calls(fake_run)
+    assert ["xdotool", "mousemove", "--sync", "322", "644"] in moves
+
+
+def test_attempt_confirms_when_window_is_gone(monkeypatch):
+    # The window id goes invalid after the click (the game
+    # transitioned into a new window, or exited): there is nothing
+    # left to click, so that counts as left, not as a miss.
+    fake_run = _FakeRun()
+    calls = {"n": 0}
+
+    def fake_check_output(cmd, **kwargs):
+        if cmd[:2] == ["xdotool", "getmouselocation"]:
+            return "X=10\nY=20\nSCREEN=0\nWINDOW=99\n"
+        if cmd[:2] == ["xdotool", "getwindowgeometry"]:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return "X=100\nY=50\nWIDTH=1120\nHEIGHT=976\nSCREEN=0\n"
+            raise AssertionError("window gone")
+        if cmd[:2] == ["xdotool", "getactivewindow"]:
+            return "12345"
+        raise AssertionError(f"unexpected xdotool call: {cmd}")
+
+    monkeypatch.setattr(
+        lc.shutil, "which",
+        lambda name: f"/usr/bin/{name}" if name == "xdotool" else None)
+    monkeypatch.setattr(lc, "run_cmd", fake_run)
+    monkeypatch.setattr(lc, "check_output_cmd", fake_check_output)
+    _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert clicked
+    assert confirmed
+    assert "window is gone" in reason
+
+
+def test_no_template_machinery_left_in_module():
+    # The click path is geometric: no template matching, no
+    # screenshot helper, no capture helper.
+    for name in ("find_login_button", "find_login_button_in_files",
+                 "capture_window_screenshot", "capture_login_window",
+                 "bundled_login_template_path",
+                 "bundled_login_template_paths",
+                 "resolve_login_template_path",
+                 "resolve_login_template_paths",
+                 "geometry_matches_screenshot"):
+        assert not hasattr(lc, name), name
+    params = list(inspect.signature(attempt_login_click).parameters)
+    assert params == ["wid", "state"]
+    params = list(inspect.signature(maybe_click_login).parameters)
+    assert params == ["state", "wid", "name", "now", "log"]
+
+
+# --- maybe_click_login: retries, deadline, give-up ---
+
+def test_maybe_click_login_gives_up(monkeypatch):
+    state = LoginClickState(deadline_mono=1000.0)
+    # The deadline runs from first activation, so anchor it: the
+    # window became active at 880, giving a 120 s window to 1000.
+    state.note_activated(880.0)
+    state.done = False
+    logged = []
+    maybe_click_login(state, "12345", "alt", 1000.0, log=logged.append)
+    assert state.done
+    assert state.gave_up
+    assert any("gave up" in line for line in logged)
+    # Second call is a no-op.
+    maybe_click_login(state, "12345", "alt", 1001.0, log=logged.append)
+    assert len([line for line in logged if "gave up" in line]) == 1
+
+
+def test_maybe_click_login_deadline_counts_from_first_activation(monkeypatch):
+    """The click deadline is anchored when the window first becomes
+    active, not when the supervisor first sees it — and not at hunt
+    start. A window sighted 150 s after hunt start, whose activation
+    keeps being refused, must not burn its 120 s while it was never
+    usable."""
+    calls = []
+
+    def fake_attempt(*args, **kwargs):
+        calls.append(args)
+        return False, False, "window is 1920x1080, not the 1120x976 login window"
+
+    monkeypatch.setattr(lc, "attempt_login_click", fake_attempt)
+    hunt_start = 1000.0
+    sighting = hunt_start + 150.0
+    # Exactly how the supervisor constructs the state on first
+    # sighting: deadline = sighting + timeout (a placeholder until
+    # the first activation re-anchors it).
+    state = LoginClickState(deadline_mono=sighting + LOGIN_CLICK_TIMEOUT_SECS)
+    logged = []
+    # Never activated: far past the nominal deadline, still alive.
+    maybe_click_login(state, "12345", "alt", sighting, log=logged.append)
+    assert len(calls) == 1
+    assert not state.done
+    maybe_click_login(state, "12345", "alt",
+                      sighting + 1000.0, log=logged.append)
+    assert len(calls) == 2
+    assert not state.done
+    assert not any("gave up" in line for line in logged)
+    # The window becomes active at sighting + 1000: the 120 s window
+    # runs from there.
+    state.note_activated(sighting + 1000.0)
+    maybe_click_login(state, "12345", "alt",
+                      sighting + 1000.0 + 100.0, log=logged.append)
+    assert len(calls) == 3
+    assert not state.done
+    maybe_click_login(state, "12345", "alt",
+                      sighting + 1000.0 + LOGIN_CLICK_TIMEOUT_SECS,
+                      log=logged.append)
+    assert state.done and state.gave_up
+    assert any("gave up" in line for line in logged)
+
+
+def test_slow_transition_retries_then_confirms(monkeypatch):
+    """Regression: a window still at the login size after the first
+    click is a slow login transition (or a miss), not a terminal
+    failure and not a success. The launch retries from fresh state
+    and only finishes once the window has left the login size."""
+    script = iter([
+        (True, False, "clicked at (222, 634) [window 1120x976+100+50], "
+                      "but the window is still the 1120x976 login window"),
+        (True, True, "clicked at (222, 634) [window 1120x976+100+50]; "
+                     "window is now 1600x900"),
+    ])
+    monkeypatch.setattr(lc, "attempt_login_click",
+                        lambda *a, **k: next(script))
+    state = LoginClickState(deadline_mono=100000.0)
+    state.note_activated(100.0)
+    logged = []
+    maybe_click_login(state, "12345", "alt", 100.0, log=logged.append)
+    assert state.clicks == 1
+    assert not state.done
+    assert any("retrying (click 1 of 3)" in line for line in logged)
+    maybe_click_login(state, "12345", "alt", 116.0, log=logged.append)
+    assert state.done
+    assert not state.gave_up
+    assert any("Auto-clicked LOG IN" in line for line in logged)
+
+
+def test_maybe_click_gives_up_after_three_missed_clicks(monkeypatch):
+    """Three clicks, window still at the login size every time: the
+    launch gives up with the saved-login hint, and a fourth call is
+    a no-op."""
+    calls = []
+
+    def fake_attempt(*args, **kwargs):
+        calls.append(1)
+        return (True, False, "clicked at (222, 634) "
+                             "[window 1120x976+100+50], but the window "
+                             "is still the 1120x976 login window")
+
+    monkeypatch.setattr(lc, "attempt_login_click", fake_attempt)
+    state = LoginClickState(deadline_mono=100000.0)
+    state.note_activated(100.0)
+    logged = []
+    for t in (100.0, 116.0, 132.0, 148.0):
+        maybe_click_login(state, "12345", "alt", t, log=logged.append)
+    assert len(calls) == MAX_CLICKS_PER_LAUNCH
+    assert state.done and state.gave_up
+    assert any("still the 1120x976 login window after 3 clicks" in line
+               for line in logged)
+    assert any("saved login" in line for line in logged)

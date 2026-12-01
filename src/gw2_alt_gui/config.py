@@ -40,6 +40,7 @@ CONFIG_DEFAULTS = [
     ("GW2_DISABLE_WAYLAND_WARNING", '"0"'),
     ("GW2_GRID_SCREEN", '"0"'),
     ("GW2_GRID_AR", '"16:9"'),
+    ("GW2_AUTO_CLICK_LOGIN", '"0"'),
 ]
 CONFIG_TAIL_NAMES = (
     "GW2_MAX_CLIENTS",
@@ -47,6 +48,7 @@ CONFIG_TAIL_NAMES = (
     "GW2_DISABLE_WAYLAND_WARNING",
     "GW2_GRID_SCREEN",
     "GW2_GRID_AR",
+    "GW2_AUTO_CLICK_LOGIN",
 )
 # The options rendered as the tail block of every generated config.sh.
 # Their values come from CONFIG_DEFAULTS above — there is no second list.
@@ -57,6 +59,7 @@ CONFIG_DEFAULT_COMMENTS = {
     "GW2_DISABLE_WAYLAND_WARNING": 'Set to "1" to hide the Wayland/xdotool warning at startup.',
     "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
+    "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to click the LOG IN button once per launch (fixed offset in the 1120x976 login window).',
 }
 
 def _config_tail_lines():
@@ -259,6 +262,7 @@ def load_config():
     echo "CONF_NOWAYLANDWARN::$GW2_DISABLE_WAYLAND_WARNING"
     echo "CONF_GRIDSCREEN::$GW2_GRID_SCREEN"
     echo "CONF_GRIDAR::$GW2_GRID_AR"
+    echo "CONF_AUTOCLICK::$GW2_AUTO_CLICK_LOGIN"
     # Handle Flags Array
     if [[ ! "$(declare -p GW2_FLAGS 2>/dev/null)" =~ "declare -a" ]]; then
         read -ra GW2_FLAGS <<< "$GW2_FLAGS"
@@ -287,6 +291,7 @@ def load_config():
         'GW2_DISABLE_WAYLAND_WARNING': False,
         'GW2_GRID_SCREEN': 0,
         'GW2_GRID_AR': "16:9",
+        'GW2_AUTO_CLICK_LOGIN': False,
         'GW2_FLAGS': [],
     }
 
@@ -319,6 +324,8 @@ def load_config():
                 pass
         elif key == 'CONF_GRIDAR' and val:
             config['GW2_GRID_AR'] = val.strip()
+        elif key == 'CONF_AUTOCLICK':
+            config['GW2_AUTO_CLICK_LOGIN'] = val.strip() == '1'
         elif key == 'CONF_FLAG': config['GW2_FLAGS'].append(val)
 
     return config
@@ -378,6 +385,9 @@ SETTINGS_OPTIONS = [
     {"name": "GW2_DISABLE_WAYLAND_WARNING", "kind": "bool", "default": "0",
      "label": "Hide Wayland warning", "help": "Hide the Wayland/xdotool warning at startup.",
      "section": "Launcher", "restart": True},
+    {"name": "GW2_AUTO_CLICK_LOGIN", "kind": "bool", "default": "0",
+     "label": "Auto-click LOG IN", "help": "Click the LOG IN button once per launch (fixed offset in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
+     "section": "Launcher"},
     # Grid layout
     {"name": "GW2_GRID_SCREEN", "kind": "int", "default": "0", "min": 0, "max": 16,
      "label": "Grid screen", "help": "Screen index for Grid Layout (0 = first screen).",

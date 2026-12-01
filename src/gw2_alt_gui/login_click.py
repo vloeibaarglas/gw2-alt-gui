@@ -1,0 +1,454 @@
+"""LOG IN auto-click: one real mouse click on the game's LOG IN button.
+
+No passwords, no typing, no keyring. The game itself remembers each
+account's login (Local.dat, saved at Configure); the only missing step
+is pressing LOG IN, after which the game's own 5-second auto-play
+takes over.
+
+The click is purely geometric — window measurement plus a fixed
+offset. No screenshot and no image matching. That is deliberate,
+and the login window makes it sound:
+
+* The login window is ALWAYS fixed-size 1120x976 (min == max,
+  confirmed live with xprop), and the login form has not changed in
+  a decade. The LOG IN button sits at the same place in that window
+  every time.
+* The offset is MEASURED from Jerry's real captures, not guessed,
+  and expressed as FRACTIONS of the window size, so the click math
+  uses the live geometry: the white "LOG IN" text centre in the
+  black-background capture is (122, 584) in 1120x976, i.e.
+  x = 122/1120, y = 584/976. The orange button face in the
+  art-background screenshot maps to (129.5, 585) in the same
+  coordinates (the white screenshot is a crop of the window at
+  offset (35, 198) — confirmed by the input fields and the progress
+  bar landing on exactly the same rows under that shift), so the
+  two measurements agree within 8 px; the fractions reproduce
+  (122, 584) exactly at the gated size, in the middle of a ~137 px
+  wide clickable face. The earlier stripped fraction (0.105w/0.634h,
+  y=619) is NOT reused: its y is 34 px below the measured button.
+  The fractions are for robustness of the click math, not a licence
+  to click other-sized windows: the 1120x976 size gate still applies.
+* A single untouched account already proved the coordinate mapping:
+  xdotool's geometry origin is the same client-area origin the
+  screenshots used, so origin + offset lands on the button.
+
+Safety invariants — a click is never a guess:
+* Click ONLY when the window is the 1120x976 login window (within
+  the 8 px tolerance xdotool geometry has always carried — the same
+  tolerance the old screenshot/geometry check used). Any other size
+  is not the login window: no click, retry later. The patcher needs
+  no size test here: the supervisor already tells patcher from game
+  by the owning process's cmdline (Gw2.exe vs Gw2-64.exe), so a
+  patcher window never reaches this code — and Jerry's flow has no
+  separate patcher window at all (the game opens straight to login
+  as Gw2-64.exe).
+* The window must be active first (see _ensure_active), and the
+  geometry is re-read immediately before the click: if it moved
+  since the check, no click happens from stale coordinates.
+* One click per launch attempt, inside a 120 s window counted from
+  when the game window first becomes active (activation refused
+  while the user is busy does not burn the deadline). A click that
+  leaves the window at the login size is retried, not terminal: at
+  most 3 clicks per launch, each from fresh geometry, 15 s apart.
+* Success is verified WITHOUT a screenshot: after the click, the
+  window is polled until it leaves the 1120x976 login size (the
+  game leaves the fixed-size login window for the game window) or
+  15 s pass. The game can take a few seconds to leave the login
+  screen, so the poll waits before concluding a miss — a slow
+  transition is not a miss. If the window is gone entirely (id
+  invalid), that also counts as left: the game either transitioned
+  or exited, and either way there is nothing left to click.
+* Activation is requested once and then polled for effect — never
+  hammered. A refused `windowactivate` makes the desktop mark the
+  window "demands attention" (taskbar flash / attention sound); the
+  click flow is the only supervisor caller of it, and re-issuing the
+  request every 15 s re-rings that bell. So: skip the request
+  entirely when the window is already active, issue it at most once
+  per attempt, poll the active state a few times with short sleeps,
+  and rate-limit requests across attempts (30 s). A window that
+  never becomes active is never clicked into blind.
+* The pointer position is saved before the click and restored after.
+* Everything is behind GW2_AUTO_CLICK_LOGIN (default off).
+"""
+import shutil
+import time
+
+from .placement import parse_window_geometry
+from .proc import check_output_cmd, run_cmd
+
+# The login window is fixed-size (xprop WM_NORMAL_HINTS min == max).
+LOGIN_WINDOW_WIDTH = 1120
+LOGIN_WINDOW_HEIGHT = 976
+# Centre of the LOG IN button as fractions of the window size,
+# measured from Jerry's real captures (see the module docstring):
+# the white LOG IN text centre is (122, 584) in 1120x976, and the
+# orange button face maps to (129.5, 585) — the two agree within
+# 8 px. The fractions reproduce (122, 584) exactly at the gated
+# size; the click uses the LIVE geometry, so the point follows the
+# window wherever the window manager put it.
+LOGIN_BUTTON_OFFSET_FRAC = (122 / 1120, 584 / 976)
+# xdotool geometry vs the real window size may differ by a few px
+# (borders, rounding); beyond this the window is not the login
+# window and no click happens.
+GEOMETRY_TOLERANCE_PX = 8
+
+# One click per launch attempt, at most this long after the game window
+# first becomes active (see LoginClickState: the deadline does not run
+# while activation has never succeeded, so a refused activation while
+# the user is busy does not burn the window).
+LOGIN_CLICK_TIMEOUT_SECS = 120
+# Click attempts at most this often inside the timeout window.
+LOGIN_CLICK_MIN_INTERVAL_SECS = 15
+# A click that leaves the window at the login size is retried, at
+# most this many clicks per launch, each from fresh geometry. (A slow
+# login transition is not a miss: the verification below polls for
+# the window leaving the login size, and a retry only happens when
+# it is genuinely still there.)
+MAX_CLICKS_PER_LAUNCH = 3
+# Settle after a click before checking whether the window left the
+# login size. The game can take a few seconds to leave the login
+# screen; 1 s was short enough to mistake a slow transition for a
+# missed click.
+CLICK_SETTLE_SECS = 3.0
+# How long after a click to keep polling the window size for the
+# login-to-game transition (settle included).
+CLICK_VERIFY_TIMEOUT_SECS = 15
+# Poll interval while waiting for the size change.
+CLICK_VERIFY_POLL_SECS = 1.0
+# Activation: one windowactivate request per attempt, then poll the
+# active state this many times with this delay — the window manager
+# can take a moment to apply the request. Re-issuing the request is
+# what re-rings the desktop's attention bell, so it is deliberately
+# not retried in a tight loop.
+ACTIVATION_POLLS = 3
+ACTIVATION_POLL_DELAY_SECS = 0.5
+# ... and across attempts, a windowactivate request is issued at most
+# this often, so a window the user keeps foregrounded does not get
+# its attention bell rung every 15 s for the whole launch.
+ACTIVATION_RETRY_MIN_SECS = 30
+
+
+def is_login_size(geom):
+    """True when `geom` is the 1120x976 login window (within the
+    geometry tolerance). Any other size is not the login window:
+    the game already left it, or the window is something else."""
+    if geom is None:
+        return False
+    return (abs(geom["width"] - LOGIN_WINDOW_WIDTH) <= GEOMETRY_TOLERANCE_PX
+            and abs(geom["height"] - LOGIN_WINDOW_HEIGHT)
+            <= GEOMETRY_TOLERANCE_PX)
+
+
+def click_point(geom):
+    """Window geometry -> absolute screen coordinates of the LOG IN
+    button: window origin + the measured fractional offset applied
+    to the LIVE window size."""
+    return (geom["x"] + round(LOGIN_BUTTON_OFFSET_FRAC[0]
+                              * geom["width"]),
+            geom["y"] + round(LOGIN_BUTTON_OFFSET_FRAC[1]
+                              * geom["height"]))
+
+
+def _window_geometry(wid):
+    """parse_window_geometry() for `wid`, or None when xdotool fails."""
+    try:
+        out = check_output_cmd(["xdotool", "getwindowgeometry", "--shell",
+                                str(wid)], text=True)
+    except Exception:
+        return None
+    return parse_window_geometry(out)
+
+
+def get_mouse_location():
+    """Current pointer (x, y), or None when xdotool fails."""
+    try:
+        out = check_output_cmd(["xdotool", "getmouselocation", "--shell"],
+                               text=True).strip()
+    except Exception:
+        return None
+    pos = {}
+    for line in out.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            pos[key.strip()] = value.strip()
+    try:
+        return (int(pos["X"]), int(pos["Y"]))
+    except (KeyError, ValueError):
+        return None
+
+
+def get_active_window():
+    """Id of the currently active window, or None when xdotool fails."""
+    try:
+        return check_output_cmd(["xdotool", "getactivewindow"],
+                                text=True).strip() or None
+    except Exception:
+        return None
+
+
+def _ensure_active(wid, state=None):
+    """(True, "") when window `wid` is active, else (False, reason).
+
+    Activation is requested once and then polled for effect — never
+    hammered. A refused `windowactivate` makes the desktop mark the
+    window "demands attention" (taskbar flash / attention sound), so:
+    the request is skipped entirely when the window is already
+    active, issued at most once per attempt, and rate-limited across
+    attempts via the state (ACTIVATION_RETRY_MIN_SECS). On first
+    success the state's click deadline is anchored (it counts from
+    when the window becomes usable, not from first sighting).
+    """
+    if get_active_window() == str(wid):
+        if state is not None:
+            state.note_activated(time.monotonic())
+        return True, ""
+    now = time.monotonic()
+    if state is not None and not state.can_activate(now):
+        return False, ("game window not active; waiting before "
+                       "re-activating")
+    if state is not None:
+        state.note_activate(now)
+    run_cmd(["xdotool", "windowactivate", str(wid)], check=False)
+    for _ in range(ACTIVATION_POLLS):
+        time.sleep(ACTIVATION_POLL_DELAY_SECS)
+        if get_active_window() == str(wid):
+            if state is not None:
+                state.note_activated(time.monotonic())
+            return True, ""
+    return False, "game window did not become active"
+
+
+def _geom_summary(geom):
+    """Geometry as the log prints it: 1120x976+1440+777."""
+    return (f"{geom['width']}x{geom['height']}"
+            f"+{geom['x']}+{geom['y']}")
+
+
+def _verify_left_login_size(wid, clicked_mono):
+    """Poll the window size until it leaves the 1120x976 login size
+    or CLICK_VERIFY_TIMEOUT_SECS pass since the click. Returns
+    (True, "") on success — the window resized (login accepted) or
+    is gone entirely (transitioned or exited; either way there is
+    nothing left to click) — else (False, reason)."""
+    while True:
+        geom = _window_geometry(wid)
+        if geom is None:
+            return True, "window is gone"
+        if not is_login_size(geom):
+            return True, (f"window is now "
+                          f"{geom['width']}x{geom['height']}")
+        if time.monotonic() >= clicked_mono + CLICK_VERIFY_TIMEOUT_SECS:
+            return False, ("window is still the "
+                           f"{LOGIN_WINDOW_WIDTH}x{LOGIN_WINDOW_HEIGHT} "
+                           "login window")
+        time.sleep(CLICK_VERIFY_POLL_SECS)
+
+
+def attempt_login_click(wid, state=None):
+    """Try once to click LOG IN in window `wid`. `state` is the
+    LoginClickState for this launch (or None: activation
+    rate-limiting and deadline anchoring are then skipped).
+    Returns (clicked, confirmed, reason):
+    * (False, False, reason) — no click happened (not active, not
+      the login size, window moved, ...). The caller retries later.
+    * (True, True, reason) — clicked and the window left the login
+      size after the settle: done.
+    * (True, False, reason) — clicked but the window is still the
+      login size after the verification window: a real miss OR a
+      slow transition. NOT terminal — the caller counts it and
+      retries from fresh state, up to MAX_CLICKS_PER_LAUNCH per
+      launch.
+    Never raises for expected failures, and never clicks unless the
+    window is the 1120x976 login window, active, and freshly
+    measured.
+
+    Order: save the pointer, make the window active (requested once,
+    then polled — see _ensure_active), read geometry fresh and check
+    it is the login size, then read the geometry AGAIN immediately
+    before the click and refuse to click if the window moved (the
+    click coordinates are window origin + the fractional offset
+    applied to the live size, so a stale origin lands the click
+    somewhere else entirely). Click with real XTEST input (mousemove --sync + click, not a synthetic window
+    event, not Enter), restore the pointer, then verify by polling
+    the window size: it should leave 1120x976 (login accepted, the
+    game takes over). The reason names the window geometry the click
+    coordinates were derived from, so the log can check the math.
+    """
+    if not shutil.which("xdotool"):
+        return False, False, "xdotool is missing"
+    mouse_before = get_mouse_location()
+    try:
+        # Raise first: a real pointer click lands on whatever is on
+        # top at those coordinates, so the game window must be on top.
+        # Requested once and polled, never hammered (a refused
+        # request re-rings the desktop's attention bell).
+        active, reason = _ensure_active(wid, state)
+        if not active:
+            return False, False, reason
+        geom = _window_geometry(wid)
+        if geom is None:
+            return False, False, "could not read window geometry"
+        if not is_login_size(geom):
+            return False, False, (
+                f"window is {geom['width']}x{geom['height']}, not the "
+                f"{LOGIN_WINDOW_WIDTH}x{LOGIN_WINDOW_HEIGHT} login "
+                "window")
+        # Fresh geometry, read immediately before the click: the
+        # window may have moved since the check (user dragging, WM
+        # repositioning). The click coordinates are window origin +
+        # fixed offset, so a stale origin lands the click somewhere
+        # else entirely — abort and let the next attempt start from
+        # fresh state instead.
+        fresh = _window_geometry(wid)
+        if fresh is None:
+            return False, False, "could not re-read window geometry"
+        if any(abs(fresh[k] - geom[k]) > GEOMETRY_TOLERANCE_PX
+               for k in ("x", "y", "width", "height")):
+            return False, False, (
+                f"window moved during match (geometry {_geom_summary(geom)} "
+                f"-> {_geom_summary(fresh)}); will retry")
+        geom = fresh
+        sx, sy = click_point(geom)
+        run_cmd(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
+                check=False)
+        run_cmd(["xdotool", "click", "1"], check=False)
+        # Verification, after a settle: the game can take a few
+        # seconds to leave the login screen, so a window still at
+        # the login size immediately after the click is a slow
+        # transition, not proof of a miss — but if it is still there
+        # after the verification window, the click did not land and
+        # the caller retries from fresh state.
+        clicked_mono = time.monotonic()
+        time.sleep(CLICK_SETTLE_SECS)
+        clicked_reason = (f"clicked at ({sx}, {sy}) "
+                          f"[window {_geom_summary(geom)}]")
+        left, verify_reason = _verify_left_login_size(wid, clicked_mono)
+        if left:
+            return True, True, f"{clicked_reason}; {verify_reason}"
+        return True, False, (f"{clicked_reason}, but the "
+                             f"{verify_reason}")
+    finally:
+        if mouse_before is not None:
+            try:
+                run_cmd(["xdotool", "mousemove",
+                         str(mouse_before[0]), str(mouse_before[1])],
+                        check=False)
+            except Exception:
+                pass
+
+
+def auto_click_config(launcher):
+    """(enabled, reason). Enabled only when the flag is on — the
+    click is geometric, so there is no template to resolve and no
+    screenshot tool to require."""
+    if not getattr(launcher, "auto_click_login", False):
+        return False, "GW2_AUTO_CLICK_LOGIN is off"
+    return True, ""
+
+
+class LoginClickState:
+    """Per-launch-attempt auto-click state: done after a verified
+    click, dead after the timeout, and click attempts at most every
+    LOGIN_CLICK_MIN_INTERVAL_SECS so a window that is not the login
+    size does not burn CPU in the supervisor's 5 s hunt loop.
+
+    The timeout counts from when the window first becomes ACTIVE, not
+    from first sighting: the supervisor constructs the state with
+    deadline = sighting + timeout, and the first successful activation
+    re-anchors it. A window that can never be activated (the user
+    keeps it foregrounded) therefore never burns its deadline — it
+    just keeps being retried while the game lives. Clicks are
+    bounded: a click that leaves the window at the login size counts
+    against MAX_CLICKS_PER_LAUNCH, and the launch gives up once they
+    are spent. Activation requests are rate-limited too
+    (ACTIVATION_RETRY_MIN_SECS), so a refused activation does not
+    re-ring the desktop's attention bell every attempt.
+    """
+
+    def __init__(self, deadline_mono):
+        self.deadline = deadline_mono
+        self.done = False
+        self.gave_up = False
+        self.last_reason = None
+        self.last_attempt_mono = 0.0
+        self.activated = False
+        self.clicks = 0
+        self.last_activate_mono = 0.0
+
+    def note_activated(self, now):
+        """First successful activation: anchor the deadline here."""
+        if not self.activated:
+            self.activated = True
+            self.deadline = now + LOGIN_CLICK_TIMEOUT_SECS
+
+    def can_activate(self, now):
+        """True when a windowactivate request may be issued (rate
+        limit across attempts — a refused request must not re-ring
+        the desktop's attention bell every 15 s)."""
+        return now - self.last_activate_mono >= ACTIVATION_RETRY_MIN_SECS
+
+    def note_activate(self, now):
+        self.last_activate_mono = now
+
+    def note_click_missed(self):
+        """A click that left the window at the login size. Returns
+        True when the launch's click budget is spent."""
+        self.clicks += 1
+        return self.clicks >= MAX_CLICKS_PER_LAUNCH
+
+    def should_attempt(self, now):
+        return (not self.done
+                and (not self.activated or now < self.deadline)
+                and now - self.last_attempt_mono >= LOGIN_CLICK_MIN_INTERVAL_SECS)
+
+    def note_attempt(self, now):
+        self.last_attempt_mono = now
+
+    def expired(self, now):
+        return self.activated and now >= self.deadline
+
+    def mark_clicked(self):
+        self.done = True
+
+
+def maybe_click_login(state, wid, name, now, log=print):
+    """One auto-click step for the supervisor loop. No-op when the
+    feature is off, done, or not due yet; logs state changes and the
+    first skip reason only, so the per-account log stays terse — except
+    that every click is logged (at most MAX_CLICKS_PER_LAUNCH of them),
+    because a click is the event the log is for."""
+    if state is None or state.done:
+        return
+    if state.expired(now):
+        if not state.gave_up:
+            state.gave_up = True
+            state.done = True
+            log(f"Auto-click LOG IN gave up for {name}: login did not "
+                f"complete within {LOGIN_CLICK_TIMEOUT_SECS}s after the "
+                "window became active; leaving the login screen as-is.")
+        return
+    if not state.should_attempt(now):
+        return
+    state.note_attempt(now)
+    clicked, confirmed, reason = attempt_login_click(wid, state)
+    if clicked and confirmed:
+        state.mark_clicked()
+        log(f"Auto-clicked LOG IN for {name}: {reason}.")
+    elif clicked:
+        # Clicked, but the window is still the login size after the
+        # verification window: a real miss, a pointer grabbed
+        # mid-sequence, or a slow transition. Not terminal — retry
+        # from fresh state, bounded.
+        if state.note_click_missed():
+            state.gave_up = True
+            state.done = True
+            log(f"Auto-click LOG IN gave up for {name}: still the "
+                f"{LOGIN_WINDOW_WIDTH}x{LOGIN_WINDOW_HEIGHT} login "
+                f"window after {MAX_CLICKS_PER_LAUNCH} clicks — check "
+                "the account's saved login.")
+        else:
+            log(f"Auto-clicked LOG IN for {name}: {reason} — retrying "
+                f"(click {state.clicks} of {MAX_CLICKS_PER_LAUNCH}).")
+    elif reason != state.last_reason:
+        state.last_reason = reason
+        log(f"Auto-click LOG IN not yet for {name}: {reason}.")

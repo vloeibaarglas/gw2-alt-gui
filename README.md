@@ -85,6 +85,7 @@ running launcher without a restart.
 | `GW2_MAX_CLIENTS` | `"4"` | Max game clients running at once (queued launches). |
 | `GW2_LAUNCH_DELAY` | `"5"` | Seconds between queued launches. |
 | `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup (takes effect on next restart). |
+| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button once per launch (fixed offset in the 1120x976 login window). Off by default. |
 | `GW2_GRID_SCREEN` | `"0"` | Screen index for Grid Layout (0 = first screen). |
 | `GW2_GRID_AR` | `"16:9"` | Target aspect ratio for Grid Layout, e.g. `16:9`. |
 | `GW2_MEMORY_MAX` | `""` | Per-account RAM cap (`systemd-run` scope), e.g. `8G`. Empty = no limit. |
@@ -165,6 +166,62 @@ is no keyring integration and no auto-login: first login for each account is
 manual, through Configure (see above). Configure stages the account's
 `Local.dat` so the game opens with your saved login; closing the game saves
 it back.
+
+## Auto-click LOG IN (optional, off by default)
+
+With `GW2_AUTO_CLICK_LOGIN="1"`, the supervisor presses the LOG IN
+button once per launch, after the game window appears. The game's own
+5-second auto-play then takes over. That is all it does: no typing, no
+stored credentials, one real mouse click. The click is purely
+geometric — window measurement plus a fixed offset. No screenshot
+and no image matching, so there is nothing to calibrate and no
+matching step to fail on a multi-account launch.
+
+Why geometry is sound here: the login window is always fixed-size
+1120x976 (min == max), and the login form has not changed in a
+decade. The LOG IN button sits at the same place in that window
+every time. The offset is measured from real captures, not guessed,
+and expressed as fractions of the window size: the white "LOG IN"
+text centre is (122, 584) and the orange button face centre is
+(129.5, 585) in the same 1120x976 coordinates, so the fractions
+(x = 122/1120, y = 584/976) reproduce (122, 584) exactly at the
+gated size, in the middle of a ~137 px wide clickable face.
+
+How it works: after the supervisor finds and renames the game window
+and applies the stored placement, it checks the window is the
+1120x976 login window (any other size: no click, retry later) and
+active, re-reads its geometry right before the click, and clicks at
+window origin + the button's fractional offset applied to the live
+window size, with a real mouse click (mousemove +
+click, not a synthetic event, not Enter). It saves your pointer
+position first and restores it after. Before clicking it raises the
+window (requested once, then polled for effect — a refused raise is
+never re-issued in a tight loop, since that re-rings the desktop's
+attention bell), and checks it is active. A click is verified by the
+window leaving the 1120x976 login size within 15 s (the game leaves
+the fixed-size login window for the game window); a window still at
+the login size after that is retried from fresh geometry — at most
+3 clicks per launch — after a settle long enough for a slow login
+transition, so a slow transition is not mistaken for a miss. The
+120 s window counts from when the window first becomes active, not
+from first sighting: an activation refused while you are busy does
+not burn the deadline. If the login does not complete within that
+window it gives up for that launch and logs why — the account just
+waits at the login screen, as it does today. A missed click is
+benign; a wrong click is never attempted: the size gate, the active
+check, and the fresh-geometry re-read all have to pass first. Every
+click attempt logs the window geometry the coordinates were derived
+from, so the log can check the math.
+
+The patcher needs no size test here: the supervisor already tells
+patcher from game by the owning process's cmdline (Gw2.exe vs
+Gw2-64.exe), so a patcher window never reaches the click code.
+
+Supervisor messages — including the auto-click lines (`Auto-clicked
+LOG IN`, `not yet…`, `gave up…`, `disabled…`) — go to the terminal
+AND are appended to the per-account log
+`~/.cache/gw2alts/<account>.log`. They do not appear in the GUI Log
+window, which only shows events from the GUI process itself.
 
 ## Wayland / xdotool
 

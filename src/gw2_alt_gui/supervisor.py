@@ -11,6 +11,12 @@ import time
 
 from .constants import DEBUG
 from .launcher import GW2Launcher
+from .login_click import (
+    LOGIN_CLICK_TIMEOUT_SECS,
+    LoginClickState,
+    auto_click_config,
+    maybe_click_login,
+)
 from .placement import apply_stored_placement
 from .proc import check_output_cmd, popen_cmd, run_cmd
 from .safety import validate_account_name
@@ -63,8 +69,9 @@ def _is_game_window(wpid, game_exe):
     the same Proton/umu tree, so ancestor cmdlines are shared and
     do not discriminate. Unreadable cmdline, or one naming no .exe,
     never skips the window: skipping a real game window is the
-    failure; accepting a patcher only risks a cosmetic rename, which
-    is logged and harmless.
+    failure; accepting a patcher only risks a cosmetic rename plus
+    a refused click (the patcher window is not the 1120x976 login
+    window), which is logged and harmless.
     """
     exes = _window_process_exes(wpid)
     if not exes:
@@ -161,6 +168,7 @@ def supervisor_main(name, config_data):
                 pass
 
         saw_any_window = False
+        auto_click_ok, auto_click_reason = auto_click_config(launcher)
         for attempt in range(2):  # retry once on a nonzero game exit
             with open(log_file, "a" if attempt else "w") as log:
                 # Start Wine
@@ -171,11 +179,16 @@ def supervisor_main(name, config_data):
             # if its window never appears.
             pid_file.write_text(str(proc.pid))
 
+            # Auto-click gate, logged once: here, after the first launch,
+            # so the "w" open above cannot truncate it out of the log.
+            if attempt == 0 and launcher.auto_click_login and not auto_click_ok:
+                sup_log(f"Auto-click LOG IN disabled: {auto_click_reason}.")
+
             # PID and Window Hunting Loop
             # No time cap: hunt for as long as the game process is
             # alive. Once the window is found and rename + placement
-            # are done, the loop just idles (sleep + proc check)
-            # until the game exits.
+            # are done AND the click is done or given up, the loop
+            # just idles (sleep + proc check) until the game exits.
             target_pid = str(proc.pid)
 
             sleep_secs = 5
@@ -184,6 +197,7 @@ def supervisor_main(name, config_data):
             work_done = False
             logged_skip_patcher = False
             logged_skip_ancestry = False
+            login_click_state = None
             while True:
                 if proc.poll() is not None:
                     break
@@ -261,9 +275,18 @@ def supervisor_main(name, config_data):
 
                     if win_id and game_pid:
                         if not window_seen:
-                            # First sighting this attempt: log it.
+                            # First sighting this attempt: log it, and
+                            # start the click clock. A window found
+                            # late still gets its full 120 s — the
+                            # deadline is not set at hunt start, and
+                            # is re-anchored when the window first
+                            # becomes active (activation refused while
+                            # the user is busy does not burn it).
                             window_seen = True
                             sup_log(f"Found game window {win_id} for {name}.")
+                            if auto_click_ok:
+                                login_click_state = LoginClickState(
+                                    time.monotonic() + LOGIN_CLICK_TIMEOUT_SECS)
                         pid_file.write_text(game_pid)
 
                         # Rename Window
@@ -295,10 +318,28 @@ def supervisor_main(name, config_data):
                             placement_applied = True
                             apply_stored_placement(name, win_id)
 
+                        # Auto-click LOG IN, once per launch attempt:
+                        # only after the rename + placement (placement
+                        # moves/resizes the window, so coordinates come
+                        # from geometry read after that), and only when
+                        # the window is the 1120x976 login window —
+                        # the click is window origin + a measured
+                        # fixed offset, no screenshot or template.
+                        # A miss just leaves the login screen as-is.
+                        # sup_log: supervisor lines go to the terminal
+                        # AND the per-account log file (the GUI Log
+                        # window only sees GUI-process events, so it
+                        # cannot show these — that is expected).
+                        maybe_click_login(login_click_state, win_id,
+                                          name, time.monotonic(),
+                                          log=sup_log)
                         # Window work is finished once rename +
-                        # placement are done: idle until the game
-                        # exits instead of re-checking every 5 s.
-                        if placement_applied:
+                        # placement are done and the click is done or
+                        # given up (or the feature is off): idle until
+                        # the game exits instead of re-checking every
+                        # 5 s.
+                        if placement_applied and (login_click_state is None
+                                                  or login_click_state.done):
                             work_done = True
 
                 except _SupervisorShutdown:
