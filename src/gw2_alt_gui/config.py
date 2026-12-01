@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 
 from .constants import (
     CONFIG_FILE,
@@ -64,7 +66,7 @@ CONFIG_DEFAULT_COMMENTS = {
     "GW2_DISABLE_WAYLAND_WARNING": 'Set to "1" to hide the Wayland/xdotool warning at startup.',
     "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
-    "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to click the LOG IN button once per launch (fixed offset in the 1120x976 login window).',
+    "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to click the LOG IN button up to 3 clicks per launch (fixed offset in the 1120x976 login window).',
     "GW2_LOGIN_CLICK_RETRY_SECS": "Seconds between LOG IN auto-click attempts.",
     "GW2_THEME": 'Colour scheme: "system" follows the desktop, "light" / "dark" force it.',
 }
@@ -142,6 +144,19 @@ def ensure_config_exists(ask_yes_no=None, notify=None):
             if not script_path or not os.path.exists(script_path):
                 raise Exception(f"Could not parse script path from output: {out_msg}")
 
+            # The script path comes from Lutris output: only read (and
+            # delete) it when it is inside the temp dir or the Lutris
+            # cache dir. Anything else is refused — a crafted path
+            # could point at an arbitrary file.
+            allowed_roots = [Path(tempfile.gettempdir()).resolve(),
+                             Path.home() / ".cache" / "lutris"]
+            sp = Path(script_path).resolve()
+            if not any(sp == root or root in sp.parents
+                       for root in allowed_roots):
+                raise Exception(
+                    "Refusing Lutris script outside the temp dir: "
+                    f"{script_path}")
+
             with open(script_path, 'r') as f:
                 script_content = f.read()
             os.remove(script_path)
@@ -149,7 +164,10 @@ def ensure_config_exists(ask_yes_no=None, notify=None):
             exports = []
             for line in script_content.splitlines():
                 l = line.strip()
-                if l.startswith("export "):
+                # Only plain double-quoted exports with no $, backtick,
+                # or inner double quote: anything else could execute
+                # when config.sh is sourced.
+                if re.match(r'^export [A-Za-z_][A-Za-z0-9_]*="[^"$`]*"$', l):
                     exports.append(l)
 
             content = f"""# Set this to the path to where the GW2 WINE prefix is located.
@@ -246,6 +264,30 @@ def ensure_config_complete():
     print(f"Added missing config options to {CONFIG_FILE}: {', '.join(added)}")
     return added
 
+# Wine-environment options: dialog-editable, written to config.sh, and
+# applied to the game process (see load_config / GW2Launcher.wine_env).
+# These are NOT GW2_* options, so they are not in CONFIG_DEFAULTS —
+# but they must reach the game: a value set here and never injected
+# into Wine's environment is a setting that silently does nothing.
+WINE_ENV_NAMES = (
+    "WINEARCH",
+    "WINEESYNC",
+    "WINEFSYNC",
+    "WINE_LARGE_ADDRESS_AWARE",
+    "__GL_SHADER_DISK_CACHE",
+    "__GL_SHADER_DISK_CACHE_PATH",
+    "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP",
+    "DXVK_LOG_LEVEL",
+    "WINEDEBUG",
+    "PROTONPATH",
+    "UMU_LOG",
+    "DRI_PRIME",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "WINEDLLOVERRIDES",
+    "LD_LIBRARY_PATH",
+)
+
 def load_config():
     """
     Sources the shell config file and extracts environment variables.
@@ -253,6 +295,12 @@ def load_config():
     """
     if not CONFIG_FILE.exists():
         return None
+
+    # Wine-environment options, dumped as NAME=value pairs (bash expands
+    # $VAR references, so e.g. __GL_SHADER_DISK_CACHE_PATH comes out as
+    # the real path, not the literal "$GW2_BASE_WINEPREFIX").
+    wine_env_dump = "\n".join(
+        f'    echo "CONF_WINEENV::{name}=${name}"' for name in WINE_ENV_NAMES)
 
     # Script to dump variables in a parseable format
     dump_script = f"""
@@ -272,6 +320,7 @@ def load_config():
     echo "CONF_AUTOCLICK::$GW2_AUTO_CLICK_LOGIN"
     echo "CONF_RETRYSECS::$GW2_LOGIN_CLICK_RETRY_SECS"
     echo "CONF_THEME::$GW2_THEME"
+{wine_env_dump}
     # Handle Flags Array
     if [[ ! "$(declare -p GW2_FLAGS 2>/dev/null)" =~ "declare -a" ]]; then
         read -ra GW2_FLAGS <<< "$GW2_FLAGS"
@@ -304,6 +353,9 @@ def load_config():
         'GW2_LOGIN_CLICK_RETRY_SECS': 10,
         'GW2_THEME': 'system',
         'GW2_FLAGS': [],
+        # Wine-environment options from config.sh (WINE_ENV_NAMES),
+        # only the ones actually set — unset options inject nothing.
+        'WINE_ENV': {},
     }
 
     for line in result.splitlines():
@@ -353,6 +405,13 @@ def load_config():
             config['GW2_THEME'] = (val.strip().lower()
                                    if val.strip().lower() in THEME_SCHEMES
                                    else "system")
+        elif key == 'CONF_WINEENV' and '=' in val:
+            # Wine-environment option, NAME=value. Only non-empty
+            # values are kept: an unset option must not inject an
+            # empty variable into the game's environment.
+            wname, wval = val.split('=', 1)
+            if wname in WINE_ENV_NAMES and wval:
+                config['WINE_ENV'][wname] = wval
         elif key == 'CONF_FLAG': config['GW2_FLAGS'].append(val)
 
     return config
@@ -418,7 +477,7 @@ SETTINGS_OPTIONS = [
      "label": "Theme", "help": "Colour scheme: follow the desktop (System) or force Light / Dark. Applies immediately; same as View → Theme.",
      "section": "Launcher"},
     {"name": "GW2_AUTO_CLICK_LOGIN", "kind": "bool", "default": "0",
-     "label": "Auto-click LOG IN", "help": "Click the LOG IN button once per launch (fixed offset in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
+     "label": "Auto-click LOG IN", "help": "Click the LOG IN button up to 3 clicks per launch (fixed offset in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
      "section": "Launcher"},
     {"name": "GW2_LOGIN_CLICK_RETRY_SECS", "kind": "int", "default": "10", "min": 1, "max": 120,
      "label": "LOG IN retry interval (s)", "help": "Seconds between LOG IN auto-click attempts. Retries are at most 3 clicks per launch, within the 120 s window after the window becomes active.",
@@ -502,7 +561,11 @@ def _unquote_shell(raw):
         i = 1
         while i < len(raw):
             c = raw[i]
-            if c == '\\' and i + 1 < len(raw):
+            # Inside double quotes a backslash is special only before
+            # $, backtick, ", \ and newline; before anything else it
+            # is a literal backslash (shell semantics) — collapsing
+            # it turned "\n" into "n".
+            if c == '\\' and i + 1 < len(raw) and raw[i + 1] in '$`"\\\n':
                 out.append(raw[i + 1])
                 i += 2
                 continue
@@ -581,8 +644,11 @@ def update_config_file_values(changes):
     Clearing an optional option removes its line; clearing a template
     option writes an empty value (e.g. export GW2_MEMORY_MAX="").
     A live export line is updated in place; a commented-out line is
-    replaced in place; a missing line is appended. Returns the names
-    actually changed."""
+    replaced in place; a missing line is appended. When a name has
+    several live lines (duplicates), ALL of them are updated and the
+    extras removed — read_config_file_values and bash both use the
+    LAST one, so leaving an old value behind would let the dialog
+    and the runtime disagree. Returns the names actually changed."""
     if not CONFIG_FILE.exists():
         return []
     try:
@@ -601,17 +667,26 @@ def update_config_file_values(changes):
             continue
         live_re = re.compile(rf"^\s*export\s+{re.escape(name)}\s*=.*$")
         com_re = re.compile(rf"^\s*#\s*export\s+{re.escape(name)}\s*=.*$")
-        live_idx = next((i for i, l in enumerate(lines) if live_re.match(l)), None)
+        live_idxs = [i for i, l in enumerate(lines) if live_re.match(l)]
         com_idx = next((i for i, l in enumerate(lines) if com_re.match(l)), None)
         if new_value == "":
-            if live_idx is not None:
-                del lines[live_idx]
+            if live_idxs:
+                for i in reversed(live_idxs):
+                    del lines[i]
                 changed.append(name)
             continue
         new_line = f"export {name}={new_value}"
-        if live_idx is not None:
-            if lines[live_idx] != new_line:
-                lines[live_idx] = new_line
+        if live_idxs:
+            # Update every live duplicate: read_config_file_values
+            # and bash both use the LAST one, so leaving an old value
+            # behind would let the dialog and the runtime disagree.
+            # Extras are exact duplicates once updated, so removing
+            # them is trivially safe.
+            if any(lines[i] != new_line for i in live_idxs) or len(live_idxs) > 1:
+                for i in live_idxs:
+                    lines[i] = new_line
+                for i in reversed(live_idxs[1:]):
+                    del lines[i]
                 changed.append(name)
         elif com_idx is not None:
             lines[com_idx] = new_line

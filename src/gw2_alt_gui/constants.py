@@ -9,8 +9,6 @@ from pathlib import Path
 
 DEBUG = False
 
-BUTTON_HEIGHT = 30
-
 # Colour scheme for the GUI (View → Theme; GW2_THEME in config.sh).
 # Kept here (Qt-free) so config.py and the tests can use it without
 # importing Qt.
@@ -29,11 +27,11 @@ def normalize_theme_scheme(value):
 
 HOME = Path.home()
 
-XDG_CACHE = Path(os.environ.get('XDG_CACHE_HOME', HOME / '.cache'))
+XDG_CACHE = Path(os.environ.get('XDG_CACHE_HOME') or HOME / '.cache')
 
-XDG_DATA = Path(os.environ.get('XDG_DATA_HOME', HOME / '.local/share'))
+XDG_DATA = Path(os.environ.get('XDG_DATA_HOME') or HOME / '.local/share')
 
-XDG_CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', HOME / '.config'))
+XDG_CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config')
 
 DEFAULT_RUNTIME_DIR = XDG_CACHE / 'gw2alts'
 

@@ -92,6 +92,46 @@ def safe_unmount(path):
             return True
     return False
 
+def pid_file_is_live(pid_file):
+    """True when the pid file names a live process. A file whose pid
+    is dead is stale: it is removed and this returns False, so a
+    crashed supervisor never leaves an account stuck "Running" and
+    never blocks rename/delete. An unparsable file is not live either
+    (left in place — only a dead pid is removed). A pid that exists
+    but cannot be signalled (PermissionError) is alive."""
+    try:
+        pid = int(Path(pid_file).read_text().strip())
+    except Exception:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        try:
+            Path(pid_file).unlink()
+        except Exception:
+            pass
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
+def _pid_is_launcher_or_supervisor(pid):
+    """Cmdline identity for a lock holder pid: True when it looks like
+    this launcher (or one of its supervisors), False when it is
+    clearly something else, None when the cmdline cannot be read —
+    the caller then falls back to liveness alone."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except Exception:
+        return None
+    text = raw.decode(errors="replace")
+    return "gw2_alt_gui" in text or "gw2-alt-gui" in text
+
+
 EXCLUSIVE_LOCK_NAME = "using_base_install.lock"
 
 class ExclusiveLock:
@@ -130,10 +170,17 @@ class ExclusiveLock:
                             "Refusing to run a second one."
                         )
                     else:
-                        raise Exception(
-                            f"An exclusive operation is already running (PID {holder}). "
-                            "Refusing to run a second one."
-                        )
+                        # Alive — but is it really this launcher? A dead
+                        # holder pid reused by an unrelated process
+                        # would falsely block acquisition forever, so
+                        # check the cmdline identity; an unreadable
+                        # cmdline falls back to liveness alone.
+                        if _pid_is_launcher_or_supervisor(holder) is not False:
+                            raise Exception(
+                                f"An exclusive operation is already running (PID {holder}). "
+                                "Refusing to run a second one."
+                            )
+                        # Pid reused by something else: stale, reclaim.
                 # Stale or unreadable lock: remove and retry once.
                 try:
                     self.path.unlink()
@@ -161,7 +208,11 @@ class ExclusiveLock:
 def build_memory_limit_cmd(config):
     """systemd-run scope capping RAM per account (upstream GW2_MEMORY_MAX)."""
     mem_max = config.get('GW2_MEMORY_MAX') or ''
-    if not mem_max or not shutil.which("systemd-run"):
+    if not mem_max:
+        return []
+    if not shutil.which("systemd-run"):
+        print("Warning: GW2_MEMORY_MAX is set but systemd-run is missing; "
+              "running without a memory limit.")
         return []
     uid_cgroup = Path(f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice")
     if not (uid_cgroup / "memory.max").exists():

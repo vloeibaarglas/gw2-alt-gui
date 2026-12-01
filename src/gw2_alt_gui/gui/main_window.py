@@ -69,7 +69,7 @@ from ..queue import (
     unmark_configuring,
     update_batch_worker,
 )
-from ..safety import validate_account_name
+from ..safety import pid_file_is_live, validate_account_name
 from ..tracking import format_last_launched, format_last_launched_absolute
 from ..windows import (
     activate_window,
@@ -238,7 +238,7 @@ class GW2Window(QMainWindow):
                 "uses xdotool (X11). If Wine uses its Wayland driver, xdotool cannot "
                 "see the game window and rename/grid layout will silently do nothing. "
                 "Decisive check after launching once: run "
-                "`xdotool search --onlyvisible --name \"^Guild Wars 2$\"` — a window id "
+                "`xdotool search --onlyvisible --name \"^Guild Wars 2( - .*)?$\"` — a window id "
                 "back means it works; empty means use an X11 session at login or force "
                 "Wine onto its X11 driver.")
 
@@ -645,17 +645,20 @@ class GW2Window(QMainWindow):
     def reload_config(self):
         """Re-read config.sh and rebuild the launcher in place, so
         Settings changes apply to the next launch without a restart.
-        The supervisor processes re-read config.sh themselves, so the
-        file is the source of truth; if the new launcher cannot be
-        built (e.g. the data dir moved to another device), the old
-        one is kept and a warning is printed. Returns True when the
-        in-memory launcher was rebuilt. A theme change saved from the
-        Settings dialog is applied live here too (same as View → Theme)."""
+        Supervisors do NOT re-read config.sh themselves: each one
+        loads the config once at spawn, from the config data passed
+        to it, so config.sh is the source of truth only for the next
+        launch. The new config is assigned only after the new launcher
+        builds and sets up successfully; if it cannot be built (e.g.
+        the data dir moved to another device), the old config and
+        launcher are kept and a warning is printed. Returns True when
+        the in-memory launcher was rebuilt. A theme change saved from
+        the Settings dialog is applied live here too (same as
+        View → Theme)."""
         old_scheme = self.theme_scheme
         config = load_config()
         if not config:
             return False
-        self.config = config
         try:
             launcher = GW2Launcher(config)
             launcher.setup_dirs()
@@ -663,6 +666,7 @@ class GW2Window(QMainWindow):
             print(f"Warning: settings saved, but the new launcher could not "
                   f"be set up ({e}); next launch still uses the new config.")
             return False
+        self.config = config
         self.launcher = launcher
         new_scheme = normalize_theme_scheme(config.get("GW2_THEME", "system"))
         if new_scheme != old_scheme:
@@ -807,7 +811,9 @@ class GW2Window(QMainWindow):
                 return
 
             log_event(f"Update started for {len(names)} account(s): {', '.join(names)}")
-            threading.Thread(target=update_batch_worker, args=(self.launcher, names), daemon=True).start()
+            # Not a daemon thread: quitting mid-update must not
+            # abandon the exclusive-run restore (same as Configure).
+            threading.Thread(target=update_batch_worker, args=(self.launcher, names)).start()
 
         elif action == "close":
             for name in names:
@@ -823,18 +829,27 @@ class GW2Window(QMainWindow):
 
         elif action == "clean":
             for name in names:
+                # Pid liveness only, NOT the mount dir: a stale mount
+                # is exactly what Unmount overlays is for, and
+                # blocking on the mount dir would make it useless.
+                if pid_file_is_live(self.launcher.runtime_dir / f"{name}.pid"):
+                    QMessageBox.warning(self, "Running",
+                        f"{name} is still running; stop it before "
+                        "unmounting its overlay.")
+                    log_event(f"Cleanup refused for {name}: account is running")
+                    continue
                 self.launcher.cleanup_account(name)
                 log_event(f"Cleaned up {name}")
             self.poll_status()
 
     def arrange_grid(self):
-        err = perform_grid_layout(self.launcher, self.launcher.grid_screen,
-                                  self.get_selected_names(), self.launcher.grid_ar)
-        if err:
-            log_event(f"Grid layout failed: {err}")
-            QMessageBox.critical(self, "Error", err)
+        result = perform_grid_layout(self.launcher, self.launcher.grid_screen,
+                                     self.get_selected_names(), self.launcher.grid_ar)
+        if isinstance(result, str):
+            log_event(f"Grid layout failed: {result}")
+            QMessageBox.critical(self, "Error", result)
         else:
-            log_event(f"Grid layout arranged for {len(self.get_selected_names())} account(s)")
+            log_event(f"Grid layout arranged {result} window(s)")
 
     def run_blocking(self, name, args):
         mark_configuring(name)

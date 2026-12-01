@@ -35,12 +35,18 @@ def main(argv=None):
         return 0
 
     # Supervisor mode: no Qt, no GUI — just run the game instance.
-    if len(args) > 1 and args[0] == "--supervisor":
+    if args and args[0] == "--supervisor":
+        if len(args) < 2:
+            print("Error: --supervisor needs an account name "
+                  "(gw2-alt-gui --supervisor <account>).", file=sys.stderr)
+            print(USAGE, end="", file=sys.stderr)
+            return 2
         name = args[1]
         config = load_config()
-        if config:
-            supervisor_main(name, config)
-        return 0
+        if not config:
+            print(f"Error: could not load {CONFIG_FILE}.", file=sys.stderr)
+            return 1
+        return supervisor_main(name, config)
 
     # GUI mode from here on.
     from PySide6.QtWidgets import QApplication, QMessageBox

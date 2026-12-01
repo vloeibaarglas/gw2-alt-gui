@@ -166,7 +166,7 @@ Jerry's dark desktop is white, on top of the forced-light background.
   that every `$variable` in the template is supplied by
   `stylesheet()`. 98 tests pass, ruff clean.
 
-## 6923712 — Single-instance guard: a second copy refuses to start (2026-12-01)
+## 6923712 — Single-instance guard: second copy refuses to start (2026-12-01)
 
 The GUI launcher now takes a non-blocking exclusive `fcntl.flock` on
 `launcher.lock` in the runtime dir (`GW2_ALT_RUNTIME_DIR`, default

@@ -7,7 +7,7 @@ import time
 
 from .events import log_event
 from .proc import popen_cmd
-from .safety import is_mounted, validate_account_name
+from .safety import is_mounted, pid_file_is_live, validate_account_name
 
 
 _LAUNCH_QUEUE = []
@@ -45,29 +45,14 @@ def account_status(launcher, name):
         return "Running (Configure)"
     if is_queued(name):
         return "Queued"
-    if (launcher.runtime_dir / f"{name}.pid").exists():
+    # A pid file whose pid is dead is stale (crashed supervisor): it
+    # is removed here and the account reads as not running, instead
+    # of staying "Running" and blocking rename/delete forever.
+    if pid_file_is_live(launcher.runtime_dir / f"{name}.pid"):
         return "Running"
     if is_mounted(launcher.runtime_dir / name):
         return "Mounted (Idle)"
     return "Stopped"
-
-def status_summary(launcher):
-    """One-line summary for the status bar, e.g.
-    "20 accounts · 2 running · 1 queued"."""
-    accounts = launcher.list_accounts()
-    running = queued = 0
-    for name in accounts:
-        s = account_status(launcher, name)
-        if s.startswith("Running"):
-            running += 1
-        elif s == "Queued":
-            queued += 1
-    parts = [f"{len(accounts)} account{'s' if len(accounts) != 1 else ''}"]
-    if running:
-        parts.append(f"{running} running")
-    if queued:
-        parts.append(f"{queued} queued")
-    return " · ".join(parts)
 
 def _launch_prune_locked():
     """Drop finished supervisors from _LAUNCH_RUNNING (call with lock held)."""
@@ -75,10 +60,6 @@ def _launch_prune_locked():
     for n in done:
         del _LAUNCH_RUNNING[n]
         log_event(f"{n}: game/supervisor exited (slot freed)")
-
-def get_queued_names():
-    with _LAUNCH_LOCK:
-        return list(_LAUNCH_QUEUE)
 
 def is_queued(name):
     with _LAUNCH_LOCK:

@@ -8,6 +8,7 @@ commit message, not here.
 """
 import gw2_alt_gui.__main__ as main_mod
 import gw2_alt_gui.single_instance as si
+import pytest
 from gw2_alt_gui.single_instance import SingleInstanceLock, take_single_instance_lock
 
 
@@ -61,6 +62,51 @@ def test_acquire_raises_when_runtime_dir_unusable(tmp_path):
         raise AssertionError("acquire should raise OSError on an unusable dir")
 
 
+def test_context_manager_raises_when_lock_held(tmp_path):
+    # __enter__ must not silently hand back a lock it never got:
+    # a second copy entering the context manager while the first
+    # holds the lock must fail loudly, not start a second window.
+    first = SingleInstanceLock(tmp_path)
+    assert first.acquire() is True
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            with SingleInstanceLock(tmp_path):
+                pass
+    finally:
+        first.release()
+
+
+def test_supervisor_no_name_exits_2(capsys):
+    # Bare --supervisor must not fall through to GUI mode.
+    assert main_mod.main(["--supervisor"]) == 2
+    err = capsys.readouterr().err
+    assert "--supervisor needs an account name" in err
+    assert "Usage:" in err
+
+
+def test_supervisor_config_load_failure_exits_1(monkeypatch, capsys):
+    # A supervisor that cannot load the config must not exit 0.
+    monkeypatch.setattr(main_mod, "load_config", lambda: None)
+    calls = []
+    monkeypatch.setattr(
+        main_mod, "supervisor_main",
+        lambda name, config: calls.append(name),
+    )
+    assert main_mod.main(["--supervisor", "alt"]) == 1
+    assert calls == []
+    assert "could not load" in capsys.readouterr().err
+
+
+def test_supervisor_returns_supervisor_exit_code(monkeypatch):
+    # main() returns supervisor_main's code, not a blanket 0.
+    monkeypatch.setattr(
+        main_mod, "load_config",
+        lambda: {"GW2_ALT_RUNTIME_DIR": "/tmp"},
+    )
+    monkeypatch.setattr(main_mod, "supervisor_main", lambda name, config: 3)
+    assert main_mod.main(["--supervisor", "alt"]) == 3
+
+
 def test_help_takes_no_lock(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
     assert main_mod.main(["--help"]) == 0
@@ -77,7 +123,7 @@ def test_supervisor_bypasses_lock(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         main_mod, "supervisor_main",
-        lambda name, config: calls.append(name),
+        lambda name, config: calls.append(name) or 0,
     )
     monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
     assert main_mod.main(["--supervisor", "alt"]) == 0

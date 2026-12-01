@@ -220,3 +220,256 @@ def test_format_option_value_choice():
     # A choice formats like any other quoted string value.
     assert format_option_value({"kind": "choice"}, "dark") == '"dark"'
     assert format_option_value({"kind": "choice"}, "system") == '"system"'
+
+
+# ---------------------------------------------------------------------------
+# N1 — _unquote_shell backslash semantics (audit cleanup)
+# ---------------------------------------------------------------------------
+
+def test_unquote_shell_backslash_before_n_preserved():
+    # Inside double quotes a backslash is special only before $, `, ", \
+    # and newline; before 'n' it is a literal backslash.
+    assert _unquote_shell('"a\\nb"') == "a\\nb"
+
+
+def test_unquote_shell_backslash_before_quote_consumed():
+    assert _unquote_shell('"a\\"b"') == 'a"b'
+
+
+def test_unquote_shell_double_backslash_collapses():
+    assert _unquote_shell('"a\\\\b"') == "a\\b"
+
+
+def test_unquote_shell_backslash_before_dollar_consumed():
+    assert _unquote_shell('"a\\$b"') == "a$b"
+
+
+def test_unquote_shell_backslash_before_backtick_consumed():
+    assert _unquote_shell('"a\\`b"') == "a`b"
+
+
+# ---------------------------------------------------------------------------
+# N11 — duplicate live lines in config.sh (audit cleanup)
+# ---------------------------------------------------------------------------
+
+def test_update_config_file_values_dedups_live_lines(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import update_config_file_values
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_MAX_CLIENTS="2"\n'
+        'export GW2_MAX_CLIENTS="4"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    changed = update_config_file_values({"GW2_MAX_CLIENTS": "5"})
+    assert changed == ["GW2_MAX_CLIENTS"]
+    lines = [l for l in cfg.read_text().splitlines()
+             if "GW2_MAX_CLIENTS" in l and l.strip().startswith("export")]
+    assert lines == ['export GW2_MAX_CLIENTS="5"']
+
+
+def test_update_config_file_values_clear_optional_removes_all_live_lines(
+        tmp_path, monkeypatch):
+    from gw2_alt_gui.config import SETTINGS_OPTIONS, update_config_file_values
+
+    # GW2_MEMORY_MAX is NOT optional in SETTINGS_OPTIONS (clearing it
+    # writes an empty value instead of removing the line), so the
+    # clear-removes-all case uses PROTONPATH, which is optional.
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    assert by_name["PROTONPATH"].get("optional") is True
+    assert by_name["GW2_MEMORY_MAX"].get("optional") is not True
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export PROTONPATH="/opt/proton-a"\n'
+        'export PROTONPATH="/opt/proton-b"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    changed = update_config_file_values({"PROTONPATH": ""})
+    assert changed == ["PROTONPATH"]
+    assert "PROTONPATH" not in cfg.read_text()
+
+
+def test_update_config_file_values_no_change_when_already_equal(
+        tmp_path, monkeypatch):
+    from gw2_alt_gui.config import update_config_file_values
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_MAX_CLIENTS="5"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    assert update_config_file_values({"GW2_MAX_CLIENTS": "5"}) == []
+    assert cfg.read_text() == (
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_MAX_CLIENTS="5"\n')
+
+
+# ---------------------------------------------------------------------------
+# C5 — CONFIG_DEFAULTS vs SETTINGS_OPTIONS agreement (test only)
+# ---------------------------------------------------------------------------
+
+def test_config_defaults_agree_with_settings_options():
+    from gw2_alt_gui.config import SETTINGS_OPTIONS
+
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    compared = []
+    for name, default in CONFIG_DEFAULTS:
+        if name not in by_name:
+            continue
+        compared.append(name)
+        opt_default = by_name[name]["default"]
+        if by_name[name]["kind"] == "flags":
+            # GW2_FLAGS represents its default as a parenthesised flag
+            # list ("()") in both lists; compare the flag list inside
+            # the parens rather than the raw representation.
+            def _flags(s):
+                s = s.strip()
+                if s.startswith("(") and s.endswith(")"):
+                    s = s[1:-1].strip()
+                return s.split() if s else []
+            assert _flags(_unquote_shell(default)) == _flags(opt_default), name
+        else:
+            assert _unquote_shell(default) == opt_default, name
+    # Every CONFIG_DEFAULTS name that also appears in SETTINGS_OPTIONS
+    # was compared; WINE and the WINE_ENV_NAMES options live only in
+    # SETTINGS_OPTIONS and are out of scope for this check.
+    assert compared == [name for name, _ in CONFIG_DEFAULTS
+                        if name in by_name]
+
+
+# ---------------------------------------------------------------------------
+# S11 — Lutris import validation in ensure_config_exists (audit cleanup)
+# ---------------------------------------------------------------------------
+
+def _fake_lutris(monkeypatch, tmp_path, script_path):
+    """Fake `lutris -l` and `lutris --output-script gw2` via
+    config_mod.check_output_cmd, and pretend lutris is installed."""
+    def fake_check_output_cmd(args, **kwargs):
+        if args[:2] == ["lutris", "-l"]:
+            return "1 | Guild Wars 2 | gw2 | wine | /some/path\n"
+        if args[:2] == ["lutris", "--output-script"]:
+            return f"Wrote script to: '{script_path}'\n"
+        raise AssertionError(f"unexpected command: {args}")
+    monkeypatch.setattr(config_mod, "check_output_cmd", fake_check_output_cmd)
+    monkeypatch.setattr(config_mod.shutil, "which",
+                        lambda name: "/usr/bin/lutris")
+
+
+def test_ensure_config_exists_lutris_import_filters_malicious_lines(
+        tmp_path, monkeypatch):
+    from gw2_alt_gui.config import ensure_config_exists
+
+    script = tmp_path / "lutris-script.sh"
+    script.write_text(
+        'export WINEARCH="win64"\n'
+        'export WINEESYNC="1"\n'
+        'export EVIL="$(rm -rf /)"\n'
+        'export EVIL2=`id`\n'
+        'export EVIL3="$HOME/x"\n'
+        'export EVIL4=unquoted\n'
+        'export EVIL5="a"b"\n')
+    cfg = tmp_path / "config.sh"
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    monkeypatch.setattr(config_mod.tempfile, "gettempdir",
+                        lambda: str(tmp_path))
+    _fake_lutris(monkeypatch, tmp_path, script)
+    assert ensure_config_exists(ask_yes_no=lambda *a: True) is True
+    text = cfg.read_text()
+    assert 'export WINEARCH="win64"' in text
+    assert 'export WINEESYNC="1"' in text
+    for bad in ("EVIL", "EVIL2", "EVIL3", "EVIL4", "EVIL5"):
+        assert bad not in text
+    assert "rm -rf" not in text
+    # The imported script is consumed (deleted) after a good import.
+    assert not script.exists()
+
+
+def test_ensure_config_exists_lutris_script_outside_allowed_roots_refused(
+        tmp_path, monkeypatch):
+    from gw2_alt_gui.config import ensure_config_exists
+
+    # The script lives under tmp_path, but gettempdir() is faked to a
+    # DIFFERENT dir and the script is not under ~/.cache/lutris either,
+    # so the path check must refuse it.
+    other_tmp = tmp_path / "other-tmp"
+    other_tmp.mkdir()
+    script_dir = tmp_path / "scripts"
+    script_dir.mkdir()
+    script = script_dir / "lutris-script.sh"
+    script.write_text(
+        'export WINEARCH="win64"\n'
+        'export DXVK_LOG_LEVEL="info"\n')
+    cfg = tmp_path / "config.sh"
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    monkeypatch.setattr(config_mod.tempfile, "gettempdir",
+                        lambda: str(other_tmp))
+    _fake_lutris(monkeypatch, tmp_path, script)
+    # Falls back to a blank template (returns False) and does not copy
+    # the script's exports: the Lutris import marker is absent, and
+    # the script-only value ("info") never appears — the blank
+    # template's own DXVK_LOG_LEVEL="none" is what lands instead.
+    assert ensure_config_exists(ask_yes_no=lambda *a: True) is False
+    text = cfg.read_text()
+    assert "# Environment Variables from Lutris:" not in text
+    assert 'export DXVK_LOG_LEVEL="info"' not in text
+    assert 'export DXVK_LOG_LEVEL="none"' in text
+    # A refused script is NOT deleted.
+    assert script.exists()
+
+
+# ---------------------------------------------------------------------------
+# C1 (config side) — load_config Wine env parsing (audit cleanup)
+# ---------------------------------------------------------------------------
+
+def test_load_config_wine_env_parsing(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import WINE_ENV_NAMES, load_config
+
+    assert len(WINE_ENV_NAMES) == 16
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export WINEESYNC="1"\n'
+        'export WINEDEBUG="fixme-all"\n'
+        'export DXVK_LOG_LEVEL="info"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    config = load_config()
+    assert config["WINE_ENV"] == {
+        "WINEESYNC": "1",
+        "WINEDEBUG": "fixme-all",
+        "DXVK_LOG_LEVEL": "info",
+    }
+
+
+def test_load_config_wine_env_empty_and_unset_absent(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import load_config
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export WINEDEBUG=""\n'
+        'export WINEESYNC="1"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    config = load_config()
+    assert config["WINE_ENV"] == {"WINEESYNC": "1"}
+    assert "WINEDEBUG" not in config["WINE_ENV"]
+
+
+def test_load_config_wine_env_dollar_expansion(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import load_config
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export __GL_SHADER_DISK_CACHE_PATH="$GW2_BASE_WINEPREFIX"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    config = load_config()
+    assert config["WINE_ENV"]["__GL_SHADER_DISK_CACHE_PATH"] == "/some/prefix"
+
+
+def test_load_config_wine_env_empty_when_none_set(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import load_config
+
+    cfg = tmp_path / "config.sh"
+    cfg.write_text('export GW2_BASE_WINEPREFIX="/some/prefix"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    assert load_config()["WINE_ENV"] == {}

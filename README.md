@@ -20,11 +20,11 @@ for how the launcher works under the hood.
 * [uv](https://docs.astral.sh/uv/) (recommended) — manages the virtualenv and dependencies
 * `fuse-overlayfs` — overlay mounts, one per running account
 * `xdotool` — finding, renaming, moving, and resizing game windows
-* `xprop` — telling the game window apart from the launcher/patcher window
+* `xprop` — reading the window stacking order and window state for the auto-click safety check.
 * `xrandr` — monitor detection for Grid Layout
 * A Wine setup that runs Guild Wars 2, e.g. `umu-run` + GE-Proton
-  (in daily use on CachyOS this way; tested on Bazzite in its original
-  form). Set the launcher command with `WINE` in `config.sh` (default `wine`).
+  (in daily use on CachyOS this way; also tested on Bazzite).
+  Set the launcher command with `WINE` in `config.sh` (default `wine`).
 * `systemd-run` — only if you use the per-account RAM caps
   (`GW2_MEMORY_MAX`); without it the caps are skipped with a warning.
 
@@ -75,7 +75,8 @@ running launcher without a restart.
 | `GW2_MAX_CLIENTS` | `"4"` | Max game clients running at once (queued launches). |
 | `GW2_LAUNCH_DELAY` | `"5"` | Seconds between queued launches. |
 | `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup (takes effect on next restart). |
-| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button once per launch. Off by default. |
+| `GW2_THEME` | `"system"` | Colour scheme: "system" follows the desktop, "light" / "dark" force it. |
+| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button up to 3 clicks per launch. Off by default. |
 | `GW2_LOGIN_CLICK_RETRY_SECS` | `"10"` | Seconds between LOG IN auto-click attempts. |
 | `GW2_GRID_SCREEN` | `"0"` | Screen index for Grid Layout (0 = first screen). |
 | `GW2_GRID_AR` | `"16:9"` | Target aspect ratio for Grid Layout, e.g. `16:9`. |
@@ -119,7 +120,8 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
 
 ## Multiboxing
 
-* **Run:** Select multiple accounts and click **Run (Launch)**. Launches
+* **Run:** Select multiple accounts and click **Launch selected**
+  (labelled **Launch N accounts** when several are selected). Launches
   are queued: at most `GW2_MAX_CLIENTS` game clients run at once, with
   `GW2_LAUNCH_DELAY` seconds between starts (set it in `config.sh` or via
   Settings → Settings…). Accounts
@@ -143,16 +145,16 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   In-memory only; it clears when the launcher closes.
 * **Status:** Each account shows Stopped, Running, Running (Configure),
   Queued, or Mounted (Idle) — the last only when the overlay really is
-  mounted. The status bar shows "N accounts · M running · K queued" plus
-  the selected account's saved placement. Double-click an account to bring
-  its game window forward.
+  mounted. The header label shows "N accounts · M running · K queued"
+  and the footer label shows the selected account's saved placement.
+  Double-click an account to bring its game window forward.
 * **Theme:** View → Theme switches the colour scheme between System
   (follow the desktop), Light, and Dark. It applies immediately and is
   stored as `GW2_THEME` in `config.sh`; the same choice is in
   Settings → Settings… under Theme.
 * **Single instance:** Only one launcher window runs at a time. Starting
-  a second copy prints "Another copy of gw2-alt-gui is already running."
-  and exits instead of opening another window.
+  a second copy prints "Another copy of gw2-alt-gui is already running.
+  Use the running launcher window." and exits instead of opening another window.
 * **Maintenance:** Update game files runs the updater (`-image`) per
   account; Close window asks the game windows to close; Force quit kills
   the clients; Unmount overlays kills the overlay wineserver and unmounts.
@@ -169,7 +171,7 @@ never sees a password.
 ## Auto-click LOG IN (optional, off by default)
 
 With `GW2_AUTO_CLICK_LOGIN="1"`, the supervisor presses the LOG IN
-button once per launch, after the game window appears. The game's own
+button up to 3 times per launch, after the game window appears. The game's own
 5-second auto-play then takes over. That is all it does: no typing, no
 stored credentials, one real mouse click. The click is purely
 geometric — window measurement plus a fixed offset in the fixed-size
@@ -196,7 +198,7 @@ supervisor warns if `xdotool` never sees a game window during a run.
 Decisive pre-flight — launch one GW2 instance, then run:
 
 ```bash
-xdotool search --onlyvisible --name "^Guild Wars 2$"
+xdotool search --onlyvisible --name "^Guild Wars 2( - .*)?$"
 ```
 
 A window id back means the launcher's window handling works under your
@@ -205,6 +207,8 @@ its X11 driver. The warning can be silenced with
 `GW2_DISABLE_WAYLAND_WARNING=1`.
 
 ## Development
+
+The canonical dev commands live in [ARCHITECTURE.md](ARCHITECTURE.md#testing):
 
 ```bash
 uv sync --dev     # dev dependencies: pytest, ruff
@@ -240,7 +244,7 @@ config is missing — that is the expected behaviour, not a failure.
 * **"Runtime dir and Wine prefix are on different devices":** the overlay
   and the prefix must live on the same filesystem, or every launch copies
   the whole install. Move `GW2_ALT_RUNTIME_DIR` onto the prefix's device.
-* **"Could not acquire exclusive lock":** a Configure/Update is already
+* **"An exclusive operation is already running (PID …). Refusing to run a second one.":** a Configure/Update is already
   running (the lock names its pid). If that pid is dead the lock is stale
   and the next attempt reclaims it.
 * **Configure left your main login alone:** exclusive runs never overwrite

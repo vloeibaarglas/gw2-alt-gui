@@ -1,6 +1,10 @@
 """Window geometry parsing and placement storage (placement.py)."""
+import re
+
+import gw2_alt_gui.placement as placement
 from gw2_alt_gui.placement import (
     clear_window_placement,
+    find_account_window,
     get_window_placement,
     parse_window_geometry,
     set_window_placement,
@@ -52,3 +56,45 @@ def test_placement_rejects_bad_shapes():
     bad = {"window_placements": {"a": {"x": 0, "y": 0, "width": 0, "height": 540}}}
     assert get_window_placement(bad, "a") is None
     assert get_window_placement({"window_placements": "nope"}, "a") is None
+
+
+# Item 1 — find_account_window uses the anchored "^Guild Wars 2 - <name>$"
+# search, so "alt" must not resolve to the "alt2"/"alt3" windows.
+
+
+def _stub_xdotool_search(monkeypatch, name_table):
+    """Fake xdotool emulating the real regex search: return the wids
+    whose window name matches the pattern, one per line."""
+
+    def fake(cmd, text=True):
+        assert cmd[:3] == ["xdotool", "search", "--name"], cmd
+        pattern = cmd[3]
+        return "\n".join(
+            wid for wid, name in name_table.items() if re.search(pattern, name)
+        )
+
+    monkeypatch.setattr(placement, "check_output_cmd", fake)
+
+
+def test_find_account_window_exact_match(monkeypatch):
+    name_table = {
+        "111": "Guild Wars 2 - alt",
+        "222": "Guild Wars 2 - alt2",
+        "333": "Guild Wars 2 - alt3",
+    }
+    _stub_xdotool_search(monkeypatch, name_table)
+    assert find_account_window("alt") == "111"
+    assert find_account_window("alt2") == "222"
+
+
+def test_find_account_window_missing_is_none(monkeypatch):
+    _stub_xdotool_search(
+        monkeypatch,
+        {
+            "111": "Guild Wars 2 - alt",
+            "222": "Guild Wars 2 - alt2",
+            "333": "Guild Wars 2 - alt3",
+        },
+    )
+    assert find_account_window("missing") is None
+

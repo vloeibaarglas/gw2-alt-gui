@@ -164,8 +164,7 @@ def supervisor_main(name, config_data):
         launcher.setup_dirs()
         launcher.setup_account(name)
 
-        env = os.environ.copy()
-        env["WINEPREFIX"] = str(launcher.runtime_dir / name)
+        env = launcher.game_env(launcher.runtime_dir / name)
 
         cmd = [launcher.wine_cmd,
                str(launcher.runtime_dir / name / f"drive_c/Program Files/Guild Wars 2/{launcher.game_exe}"),
@@ -189,7 +188,18 @@ def supervisor_main(name, config_data):
                 pass
 
         saw_any_window = False
-        auto_click_ok, auto_click_reason = auto_click_config(launcher)
+        auto_click_ok, _ = auto_click_config(launcher)
+        # A no-relaunch marker from an earlier user kill must not
+        # suppress this run's crash relaunch: a new supervisor run
+        # starts clean (kill_account recreates the marker when the
+        # user kills the game).
+        try:
+            (launcher.runtime_dir / f"{name}.no-relaunch").unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+        last_rc = 0
         for attempt in range(2):  # retry once on a nonzero game exit
             with open(log_file, "a" if attempt else "w") as log:
                 # Start Wine
@@ -199,11 +209,6 @@ def supervisor_main(name, config_data):
             # Always write the pid file once the game process exists, even
             # if its window never appears.
             pid_file.write_text(str(proc.pid))
-
-            # Auto-click gate, logged once: here, after the first launch,
-            # so the "w" open above cannot truncate it out of the log.
-            if attempt == 0 and launcher.auto_click_login and not auto_click_ok:
-                sup_log(f"Auto-click LOG IN disabled: {auto_click_reason}.")
 
             # PID and Window Hunting Loop
             # No time cap: hunt for as long as the game process is
@@ -324,7 +329,7 @@ def supervisor_main(name, config_data):
                         try:
                             renamed = check_output_cmd(
                                 ["xdotool", "search", "--name",
-                                 f"Guild Wars 2 - {re.escape(name)}"],
+                                 f"^Guild Wars 2 - {re.escape(name)}$"],
                                 text=True, stderr=subprocess.DEVNULL).strip()
                         except subprocess.CalledProcessError:
                             renamed = ""
@@ -376,6 +381,18 @@ def supervisor_main(name, config_data):
             # Wait for Wine to finish
             rc = proc.wait()
             if rc == 0:
+                last_rc = 0
+                break
+            last_rc = rc
+            marker = launcher.runtime_dir / f"{name}.no-relaunch"
+            if marker.exists():
+                # Killed by the user (Force quit): do not relaunch.
+                try:
+                    marker.unlink()
+                except Exception:
+                    pass
+                print(f"Game for {name} exited with code {rc}; killed by "
+                      "the user, not relaunching.")
                 break
             print(f"Game for {name} exited with code {rc}; retrying once...")
             proc = None
@@ -386,12 +403,18 @@ def supervisor_main(name, config_data):
                 "If Wine is using its Wayland driver, xdotool is blind: window "
                 "rename and grid layout will silently do nothing. Try an X11 "
                 "session at login, or force Wine onto its X11 driver. Decisive "
-                "check: run `xdotool search --onlyvisible --name \"^Guild Wars 2$\"` "
+                "check: run `xdotool search --onlyvisible --name \"^Guild Wars 2( - .*)?$\"` "
                 "while the game is running; a window id back means it works."
             )
 
+        if last_rc != 0:
+            with open(launcher.runtime_dir / f"{name}.err", "w") as f:
+                f.write(f"Game exited with code {last_rc} on both "
+                        "launch attempts.\n")
+            return last_rc
     except _SupervisorShutdown as e:
         print(f"Supervisor for {name} shutting down: {e}")
+        return 0
     except Exception as e:
         # A setup failure after a successful mount must unmount before
         # writing .err, so cleanup runs first.
@@ -401,6 +424,7 @@ def supervisor_main(name, config_data):
             pass
         with open(launcher.runtime_dir / f"{name}.err", "w") as f:
             f.write(str(e))
+        return 1
     finally:
         cleanup()
         for sig, handler in old_handlers.items():
@@ -408,3 +432,4 @@ def supervisor_main(name, config_data):
                 signal.signal(sig, handler)
             except Exception:
                 pass
+    return 0
