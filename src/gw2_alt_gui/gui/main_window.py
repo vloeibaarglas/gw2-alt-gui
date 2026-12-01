@@ -45,7 +45,7 @@ from ..queue import (
     update_batch_worker,
 )
 from ..safety import validate_account_name
-from ..tracking import format_last_launched
+from ..tracking import format_last_launched, format_last_launched_absolute
 from ..windows import (
     activate_window,
     create_account_marker,
@@ -390,11 +390,20 @@ class GW2Window(QMainWindow):
                 acc = item.text(0)
                 status = account_status(self.launcher, acc)
                 placement = get_window_placement(self.settings, acc)
+                stamp = format_last_launched_absolute(self.launcher.runtime_dir, acc)
+                # Column 1 tooltip keeps the placement line and gains
+                # the absolute launch time as a second line; the Last
+                # Launched cell itself (column 2) shows the relative
+                # time only, so the tooltip is where the exact time
+                # lives now. Hovering column 2 shows it too.
+                tips = []
                 if placement:
-                    item.setToolTip(1, f"Window: {placement['width']}x{placement['height']}"
-                                       f"+{placement['x']}+{placement['y']}")
-                else:
-                    item.setToolTip(1, "")
+                    tips.append(f"Window: {placement['width']}x{placement['height']}"
+                                f"+{placement['x']}+{placement['y']}")
+                if stamp:
+                    tips.append(f"Last launched: {stamp}")
+                item.setToolTip(1, "\n".join(tips))
+                item.setToolTip(2, f"Last launched: {stamp}" if stamp else "")
                 item.setText(1, status)
                 item.setText(2, format_last_launched(self.launcher.runtime_dir, acc))
             summary = status_summary(self.launcher)

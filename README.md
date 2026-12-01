@@ -137,9 +137,9 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   launch restores that position/size (Windowed mode only). Placement →
   Clear Placement removes it.
 * **Last Launched:** The account list shows when each account was last
-  launched ("1 hour ago", "2 days ago (11/29/26, 10:04 PM)", or "Never").
-  Only a confirmed running game window counts — Configure and spawn-only
-  launches do not.
+  launched ("1 hour ago", "2 days ago", or "Never"). Hover the row for
+  the exact date and time. Only a confirmed running game window
+  counts — Configure and spawn-only launches do not.
 * **Event Log:** View → Log opens a live, scrollable log window with
   timestamped events — launches, supervisor exits, close/kill/cleanup,
   configure, update, add/rename/delete, grid layout, queue events.
