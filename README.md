@@ -24,6 +24,7 @@ credential storage or auto-login of any kind.
 * [uv](https://docs.astral.sh/uv/) — manages the virtualenv and dependencies
 * `fuse-overlayfs` — overlay mounts, one per running account
 * `xdotool` — finding, renaming, moving, and resizing game windows
+* `xprop` — telling the game window apart from the launcher/patcher window
 * `xrandr` — monitor detection for Grid Layout
 * A Wine setup that runs Guild Wars 2, e.g. `umu-run` + GE-Proton
   (in daily use on CachyOS this way; upstream was tested on Bazzite only).
@@ -43,7 +44,9 @@ uv run gw2-alt-gui
 `uv run gw2-alt-gui` is the only entry point. The old
 `python3 gw2-alt-gui.py` script is gone: the code now lives as the
 `gw2_alt_gui` package under `src/`, and the `gw2-alt-gui` console script
-is its entry point (`python -m gw2_alt_gui` works too).
+is its entry point (`python -m gw2_alt_gui` works too). The old Tkinter
+fallback is gone too: this is Qt-only now, so the Tkinter package is no
+longer needed.
 
 ## First run
 
