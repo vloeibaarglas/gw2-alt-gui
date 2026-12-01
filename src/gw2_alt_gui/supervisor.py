@@ -21,30 +21,56 @@ class _SupervisorShutdown(Exception):
     """Raised by the supervisor's signal handler to unwind to cleanup."""
     pass
 
-def _is_game_window(handle):
-    """Launcher-vs-game check via WM_NORMAL_HINTS (upstream waitrun).
+def _cmdline_exe_names(raw):
+    """Basenames of the .exe files named in raw /proc/<pid>/cmdline
+    bytes, in order. cmdline is NUL-separated argv; Wine runs the
+    Windows exe as an argument, so every field is scanned, not just
+    argv[0]. Backslashes are Windows separators, so both kinds are
+    split. No .exe named -> []."""
+    names = []
+    if not raw:
+        return names
+    for field in raw.split(b"\0"):
+        if not field:
+            continue
+        text = field.decode(errors="replace").replace("\\", "/")
+        base = text.rsplit("/", 1)[-1]
+        if base.lower().endswith(".exe"):
+            names.append(base)
+    return names
 
-    The patcher/launcher window is fixed-size (min == max); the game client
-    is resizable (no max, or min != max). Returns True for the game window.
-    """
+
+def _window_process_exes(pid):
+    """.exe basenames in /proc/<pid>/cmdline, or None when the cmdline
+    cannot be read at all."""
     try:
-        hints = check_output_cmd(["xprop", "-id", handle, "WM_NORMAL_HINTS"],
-                                 text=True, stderr=subprocess.DEVNULL)
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
     except Exception:
-        return True  # xprop missing/unreadable: do not block on the check
-    min_size = max_size = None
-    for line in hints.splitlines():
-        if "minimum size" in line:
-            m = re.search(r"(\d+) by (\d+)", line)
-            if m:
-                min_size = (int(m.group(1)), int(m.group(2)))
-        elif "maximum size" in line:
-            m = re.search(r"(\d+) by (\d+)", line)
-            if m:
-                max_size = (int(m.group(1)), int(m.group(2)))
-    if min_size is not None and max_size is not None and min_size == max_size:
-        return False
-    return True
+        return None
+    return _cmdline_exe_names(raw)
+
+
+def _is_game_window(wpid, game_exe):
+    """Game-vs-patcher check via the owning process's cmdline.
+
+    The patcher/launcher is a different wine process (Gw2.exe) from
+    the game (Gw2-64.exe), so the window PID's own cmdline
+    discriminates them. Size hints cannot: the login window itself
+    is fixed-size (min == max), so the old min==max heuristic
+    rejected the real game window every time. Only the window PID's
+    own cmdline is checked — patcher and game are siblings under
+    the same Proton/umu tree, so ancestor cmdlines are shared and
+    do not discriminate. Unreadable cmdline, or one naming no .exe,
+    never skips the window: skipping a real game window is the
+    failure; accepting a patcher only risks a cosmetic rename, which
+    is logged and harmless.
+    """
+    exes = _window_process_exes(wpid)
+    if not exes:
+        return True
+    wanted = game_exe.lower()
+    return any(name.lower() == wanted for name in exes)
 
 def supervisor_main(name, config_data):
     """
@@ -146,15 +172,24 @@ def supervisor_main(name, config_data):
             pid_file.write_text(str(proc.pid))
 
             # PID and Window Hunting Loop
+            # No time cap: hunt for as long as the game process is
+            # alive. Once the window is found and rename + placement
+            # are done, the loop just idles (sleep + proc check)
+            # until the game exits.
             target_pid = str(proc.pid)
 
-            # Wait for window to appear (wait sleep_secs seconds between checks for at most 3 minutes)
             sleep_secs = 5
-            attempts = 180 // sleep_secs
             placement_applied = False
-            for _ in range(attempts):
+            window_seen = False
+            work_done = False
+            logged_skip_patcher = False
+            logged_skip_ancestry = False
+            while True:
                 if proc.poll() is not None:
                     break
+                if work_done:
+                    time.sleep(sleep_secs)
+                    continue
 
                 game_pid = None
                 win_id = None
@@ -173,13 +208,27 @@ def supervisor_main(name, config_data):
 
                     for wid in window_ids:
                         try:
-                            # Skip the fixed-size launcher/patcher window.
-                            if not _is_game_window(wid):
-                                continue
                             # 2. Get PID of window
                             wpid = check_output_cmd(["xdotool", "getwindowpid", wid], text=True, stderr=subprocess.DEVNULL).strip()
 
-                            # 3. Check ancestry (walk up the tree)
+                            # 3. Game vs patcher: the window PID's own
+                            # cmdline must name the game exe. The
+                            # patcher is a different wine process
+                            # (Gw2.exe); size hints cannot tell them
+                            # apart — the login window is fixed-size
+                            # too — so the cmdline decides.
+                            if not _is_game_window(wpid, launcher.game_exe):
+                                if not logged_skip_patcher:
+                                    logged_skip_patcher = True
+                                    exes = _window_process_exes(wpid)
+                                    seen = (", ".join(exes) if exes
+                                            else "cmdline unreadable")
+                                    sup_log(
+                                        f"Skipped non-game window {wid} for {name}: "
+                                        f"process runs {seen} (not {launcher.game_exe}).")
+                                continue
+
+                            # 4. Check ancestry (walk up the tree)
                             curr = wpid
                             found = False
                             for _ in range(5): # Check up to 5 levels deep
@@ -202,10 +251,19 @@ def supervisor_main(name, config_data):
                                 win_id = wid
                                 game_pid = wpid
                                 break
+                            if not logged_skip_ancestry:
+                                logged_skip_ancestry = True
+                                sup_log(
+                                    f"Skipped window {wid} for {name}: pid {wpid} "
+                                    f"ancestry does not reach game pid {target_pid}.")
                         except Exception:
                             continue
 
                     if win_id and game_pid:
+                        if not window_seen:
+                            # First sighting this attempt: log it.
+                            window_seen = True
+                            sup_log(f"Found game window {win_id} for {name}.")
                         pid_file.write_text(game_pid)
 
                         # Rename Window
@@ -237,6 +295,12 @@ def supervisor_main(name, config_data):
                             placement_applied = True
                             apply_stored_placement(name, win_id)
 
+                        # Window work is finished once rename +
+                        # placement are done: idle until the game
+                        # exits instead of re-checking every 5 s.
+                        if placement_applied:
+                            work_done = True
+
                 except _SupervisorShutdown:
                     raise
                 except Exception:
@@ -252,7 +316,7 @@ def supervisor_main(name, config_data):
             proc = None
 
         if not saw_any_window:
-            print(
+            sup_log(
                 f"Warning: xdotool never saw a Guild Wars 2 window for {name}. "
                 "If Wine is using its Wayland driver, xdotool is blind: window "
                 "rename and grid layout will silently do nothing. Try an X11 "
