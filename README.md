@@ -21,7 +21,8 @@ credential storage or auto-login of any kind.
 
 * Linux
 * Python 3.11+ (3.12 pinned for development, see `.python-version`)
-* [uv](https://docs.astral.sh/uv/) — manages the virtualenv and dependencies
+* PySide6 — the Qt GUI toolkit
+* [uv](https://docs.astral.sh/uv/) (recommended) — manages the virtualenv and dependencies
 * `fuse-overlayfs` — overlay mounts, one per running account
 * `xdotool` — finding, renaming, moving, and resizing game windows
 * `xprop` — telling the game window apart from the launcher/patcher window
@@ -37,16 +38,14 @@ credential storage or auto-login of any kind.
 ```bash
 git clone https://github.com/vloeibaarglas/gw2-alt-gui.git
 cd gw2-alt-gui
-uv sync          # creates .venv, installs PySide6 + the launcher
+uv sync          # recommended: creates .venv, installs PySide6 + the launcher
 uv run gw2-alt-gui
 ```
 
-`uv run gw2-alt-gui` is the only entry point. The old
-`python3 gw2-alt-gui.py` script is gone: the code now lives as the
-`gw2_alt_gui` package under `src/`, and the `gw2-alt-gui` console script
-is its entry point (`python -m gw2_alt_gui` works too). The old Tkinter
-fallback is gone too: this is Qt-only now, so the Tkinter package is no
-longer needed.
+`uv` is the recommended way to run it, but any Python 3.11+ environment
+with PySide6 installed works: install the package (`pip install -e .`)
+and run the `gw2-alt-gui` command, or run `python -m gw2_alt_gui` from
+a checkout.
 
 ## First run
 
