@@ -90,6 +90,48 @@ def test_ensure_config_complete_keeps_existing_values(tmp_path, monkeypatch):
     assert 'export GW2_MAX_CLIENTS="2"' in cfg.read_text()
 
 
+def test_login_click_retry_option_present(tmp_path, monkeypatch):
+    # GW2_LOGIN_CLICK_RETRY_SECS is a known option: it gets
+    # auto-appended to an old config.sh and appears in the Settings
+    # dialog as an int (seconds between auto-click attempts).
+    from gw2_alt_gui.config import SETTINGS_OPTIONS
+
+    names = [name for name, _ in CONFIG_DEFAULTS]
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" in names
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" in config_mod.CONFIG_TAIL_NAMES
+    assert 'export GW2_LOGIN_CLICK_RETRY_SECS="10"' in _config_tail_lines()
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    opt = by_name["GW2_LOGIN_CLICK_RETRY_SECS"]
+    assert opt["kind"] == "int"
+    assert opt["default"] == "10"
+    assert opt["min"] == 1
+    cfg = tmp_path / "config.sh"
+    cfg.write_text('export GW2_BASE_WINEPREFIX="/some/prefix"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    added = ensure_config_complete()
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" in added
+    assert 'export GW2_LOGIN_CLICK_RETRY_SECS="10"' in cfg.read_text()
+
+
+def test_load_config_parses_retry(tmp_path, monkeypatch):
+    from gw2_alt_gui.config import load_config
+
+    def _write(value_line):
+        cfg = tmp_path / "config.sh"
+        cfg.write_text(
+            'export GW2_BASE_WINEPREFIX="/some/prefix"\n' + value_line)
+        monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+        return load_config()["GW2_LOGIN_CLICK_RETRY_SECS"]
+
+    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="5"\n') == 5
+    # Unparsable, zero, and negative values all fall back to 10 s.
+    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="bogus"\n') == 10
+    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="0"\n') == 10
+    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="-3"\n') == 10
+    # Absent entirely: the default.
+    assert _write('') == 10
+
+
 def test_auto_click_login_options_present(tmp_path, monkeypatch):
     # The auto-click flag is a known option: it gets auto-appended
     # to an old config.sh and appears in the Settings dialog (bool

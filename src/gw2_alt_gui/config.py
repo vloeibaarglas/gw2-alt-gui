@@ -42,6 +42,7 @@ CONFIG_DEFAULTS = [
     ("GW2_GRID_SCREEN", '"0"'),
     ("GW2_GRID_AR", '"16:9"'),
     ("GW2_AUTO_CLICK_LOGIN", '"0"'),
+    ("GW2_LOGIN_CLICK_RETRY_SECS", '"10"'),
     ("GW2_THEME", '"system"'),
 ]
 CONFIG_TAIL_NAMES = (
@@ -51,6 +52,7 @@ CONFIG_TAIL_NAMES = (
     "GW2_GRID_SCREEN",
     "GW2_GRID_AR",
     "GW2_AUTO_CLICK_LOGIN",
+    "GW2_LOGIN_CLICK_RETRY_SECS",
     "GW2_THEME",
 )
 # The options rendered as the tail block of every generated config.sh.
@@ -63,6 +65,7 @@ CONFIG_DEFAULT_COMMENTS = {
     "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
     "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to click the LOG IN button once per launch (fixed offset in the 1120x976 login window).',
+    "GW2_LOGIN_CLICK_RETRY_SECS": "Seconds between LOG IN auto-click attempts.",
     "GW2_THEME": 'Colour scheme: "system" follows the desktop, "light" / "dark" force it.',
 }
 
@@ -267,6 +270,7 @@ def load_config():
     echo "CONF_GRIDSCREEN::$GW2_GRID_SCREEN"
     echo "CONF_GRIDAR::$GW2_GRID_AR"
     echo "CONF_AUTOCLICK::$GW2_AUTO_CLICK_LOGIN"
+    echo "CONF_RETRYSECS::$GW2_LOGIN_CLICK_RETRY_SECS"
     echo "CONF_THEME::$GW2_THEME"
     # Handle Flags Array
     if [[ ! "$(declare -p GW2_FLAGS 2>/dev/null)" =~ "declare -a" ]]; then
@@ -297,6 +301,7 @@ def load_config():
         'GW2_GRID_SCREEN': 0,
         'GW2_GRID_AR': "16:9",
         'GW2_AUTO_CLICK_LOGIN': False,
+        'GW2_LOGIN_CLICK_RETRY_SECS': 10,
         'GW2_THEME': 'system',
         'GW2_FLAGS': [],
     }
@@ -332,6 +337,16 @@ def load_config():
             config['GW2_GRID_AR'] = val.strip()
         elif key == 'CONF_AUTOCLICK':
             config['GW2_AUTO_CLICK_LOGIN'] = val.strip() == '1'
+        elif key == 'CONF_RETRYSECS' and val:
+            # Seconds between auto-click attempts. Anything unparsable
+            # or below 1 s is not a retry interval — keep the 10 s
+            # default instead of spinning tight or never retrying.
+            try:
+                secs = int(val)
+                if secs >= 1:
+                    config['GW2_LOGIN_CLICK_RETRY_SECS'] = secs
+            except ValueError:
+                pass
         elif key == 'CONF_THEME':
             # Anything that is not a known scheme falls back to
             # "system" (see normalize_theme_scheme in constants).
@@ -404,6 +419,9 @@ SETTINGS_OPTIONS = [
      "section": "Launcher"},
     {"name": "GW2_AUTO_CLICK_LOGIN", "kind": "bool", "default": "0",
      "label": "Auto-click LOG IN", "help": "Click the LOG IN button once per launch (fixed offset in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
+     "section": "Launcher"},
+    {"name": "GW2_LOGIN_CLICK_RETRY_SECS", "kind": "int", "default": "10", "min": 1, "max": 120,
+     "label": "LOG IN retry interval (s)", "help": "Seconds between LOG IN auto-click attempts. Retries are at most 3 clicks per launch, within the 120 s window after the window becomes active.",
      "section": "Launcher"},
     # Grid layout
     {"name": "GW2_GRID_SCREEN", "kind": "int", "default": "0", "min": 0, "max": 16,

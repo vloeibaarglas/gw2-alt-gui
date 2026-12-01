@@ -5,22 +5,12 @@ on Linux. It uses `fuse-overlayfs` to create lightweight, writable snapshots
 of the game folder, so each account runs with its own configuration files
 (`Local.dat`, `GFXSettings.xml`) without duplicating the huge game client.
 
-This is a fork of [nunya83/gw2-alt-gui](https://github.com/nunya83/gw2-alt-gui)
-(base `d286f79`), which builds on the approach in Iiridayn's
-[`gw2-linux-multibox-launcher`](https://github.com/Iiridayn/gw2-linux-multibox-launcher/).
-See [CHANGES.md](CHANGES.md) for everything the fork changes relative to
-upstream. The short version: safety fixes to the account/supervisor code,
-queued launching, an event log, per-account window placement, last-launched
-tracking, a menu bar, and a Settings dialog that edits `config.sh` — and no
-credential storage or auto-login of any kind.
+No credential storage of any kind: the optional LOG IN auto-click presses
+one button and never sees a password. See [ARCHITECTURE.md](ARCHITECTURE.md)
+for how the launcher works under the hood.
 
 ![PySide6 User Interface](images/user_interface_pyside6.png)
 ![Grid Layout for Running Accounts](images/grid_layout.png)
-
-> Note: the UI was redesigned (filter box, action sidebar, status
-> dots, Settings cards — see CHANGES.md), but the screenshot above
-> still shows the pre-redesign UI. It needs a fresh capture from a
-> CachyOS run.
 
 ## Requirements
 
@@ -33,8 +23,8 @@ credential storage or auto-login of any kind.
 * `xprop` — telling the game window apart from the launcher/patcher window
 * `xrandr` — monitor detection for Grid Layout
 * A Wine setup that runs Guild Wars 2, e.g. `umu-run` + GE-Proton
-  (in daily use on CachyOS this way; upstream was tested on Bazzite only).
-  Set the launcher command with `WINE` in `config.sh` (default `wine`).
+  (in daily use on CachyOS this way; tested on Bazzite in its original
+  form). Set the launcher command with `WINE` in `config.sh` (default `wine`).
 * `systemd-run` — only if you use the per-account RAM caps
   (`GW2_MEMORY_MAX`); without it the caps are skipped with a warning.
 
@@ -85,7 +75,8 @@ running launcher without a restart.
 | `GW2_MAX_CLIENTS` | `"4"` | Max game clients running at once (queued launches). |
 | `GW2_LAUNCH_DELAY` | `"5"` | Seconds between queued launches. |
 | `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup (takes effect on next restart). |
-| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button once per launch (fixed offset in the 1120x976 login window). Off by default. |
+| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button once per launch. Off by default. |
+| `GW2_LOGIN_CLICK_RETRY_SECS` | `"10"` | Seconds between LOG IN auto-click attempts. |
 | `GW2_GRID_SCREEN` | `"0"` | Screen index for Grid Layout (0 = first screen). |
 | `GW2_GRID_AR` | `"16:9"` | Target aspect ratio for Grid Layout, e.g. `16:9`. |
 | `GW2_MEMORY_MAX` | `""` | Per-account RAM cap (`systemd-run` scope), e.g. `8G`. Empty = no limit. |
@@ -166,13 +157,14 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   account; Close window asks the game windows to close; Force quit kills
   the clients; Unmount overlays kills the overlay wineserver and unmounts.
 
-## No auto-login, no stored credentials
+## No stored credentials
 
-This fork deliberately stores no passwords and types no credentials. There
-is no keyring integration and no auto-login: first login for each account is
+This launcher deliberately stores no passwords and types no credentials.
+There is no keyring integration: first login for each account is
 manual, through Configure (see above). Configure stages the account's
-`Local.dat` so the game opens with your saved login; closing the game saves
-it back.
+`Local.dat` so the game opens with your saved login; closing the game
+saves it back. The game itself remembers the login — the launcher
+never sees a password.
 
 ## Auto-click LOG IN (optional, off by default)
 
@@ -180,65 +172,16 @@ With `GW2_AUTO_CLICK_LOGIN="1"`, the supervisor presses the LOG IN
 button once per launch, after the game window appears. The game's own
 5-second auto-play then takes over. That is all it does: no typing, no
 stored credentials, one real mouse click. The click is purely
-geometric — window measurement plus a fixed offset. No screenshot
-and no image matching, so there is nothing to calibrate and no
-matching step to fail on a multi-account launch.
-
-Why geometry is sound here: the login window is always fixed-size
-1120x976 (min == max), and the login form has not changed in a
-decade. The LOG IN button sits at the same place in that window
-every time. The offset is measured from real captures, not guessed,
-and expressed as fractions of the window size: the white "LOG IN"
-text centre is (122, 584) and the orange button face centre is
-(129.5, 585) in the same 1120x976 coordinates, so the fractions
-(x = 122/1120, y = 584/976) reproduce (122, 584) exactly at the
-gated size, in the middle of a ~137 px wide clickable face.
-
-How it works: after the supervisor finds and renames the game window
-and applies the stored placement, it checks the window is the
-1120x976 login window (any other size: no click, retry later) and
-active, re-reads its geometry right before the click, and clicks at
-window origin + the button's fractional offset applied to the live
-window size, with a real mouse click (mousemove +
-click, not a synthetic event, not Enter). It saves your pointer
-position first and restores it after. Before clicking it raises the
-window (requested once, then polled for effect — a refused raise is
-never re-issued in a tight loop, since that re-rings the desktop's
-attention bell), and checks it is active. Immediately before the
-click it also checks the window stacking order at the exact point
-it is about to click: if another window covers the LOG IN button,
-it does not click — it waits and retries from fresh geometry.
-Minimized windows and windows on another desktop cannot cover the
-point, and if the stacking list cannot be read the click proceeds
-as before. One honest limit: native Wayland windows do not appear
-in X11's stacking list, so a Wayland window covering the button
-cannot be detected this way; the raise and the retry still bound
-that case. A click is verified by the
-window leaving the 1120x976 login size within 15 s (the game leaves
-the fixed-size login window for the game window); a window still at
-the login size after that is retried from fresh geometry — at most
-3 clicks per launch — after a settle long enough for a slow login
-transition, so a slow transition is not mistaken for a miss. The
-120 s window counts from when the window first becomes active, not
-from first sighting: an activation refused while you are busy does
-not burn the deadline. If the login does not complete within that
-window it gives up for that launch and logs why — the account just
-waits at the login screen, as it does today. A missed click is
-benign; a wrong click is never attempted: the size gate, the active
-check, the fresh-geometry re-read, and the stacking check all have
-to pass first. Every
-click attempt logs the window geometry the coordinates were derived
-from, so the log can check the math.
-
-The patcher needs no size test here: the supervisor already tells
-patcher from game by the owning process's cmdline (Gw2.exe vs
-Gw2-64.exe), so a patcher window never reaches the click code.
-
-Supervisor messages — including the auto-click lines (`Auto-clicked
-LOG IN`, `not yet…`, `gave up…`, `disabled…`) — go to the terminal
-AND are appended to the per-account log
-`~/.cache/gw2alts/<account>.log`. They do not appear in the GUI Log
-window, which only shows events from the GUI process itself.
+geometric — window measurement plus a fixed offset in the fixed-size
+1120x976 login window. No screenshot and no image matching, so there
+is nothing to calibrate and no matching step to fail on a multi-account
+launch. Retries are at most 3 clicks per launch,
+`GW2_LOGIN_CLICK_RETRY_SECS` apart (default 10 s). Supervisor messages
+— including the auto-click lines — go to the terminal AND are appended
+to the per-account log `~/.cache/gw2alts/<account>.log`; they do not
+appear in the GUI Log window, which only shows events from the GUI
+process itself. How it works, in full, is in
+[ARCHITECTURE.md](ARCHITECTURE.md#auto-click-log-in).
 
 ## Wayland / xdotool
 
@@ -260,32 +203,6 @@ A window id back means the launcher's window handling works under your
 setup; empty means you need an X11 session at login or Wine forced onto
 its X11 driver. The warning can be silenced with
 `GW2_DISABLE_WAYLAND_WARNING=1`.
-
-## Project layout
-
-```
-src/gw2_alt_gui/
-  __main__.py      Entry point: --supervisor dispatch + GUI startup
-  __init__.py      Package version
-  constants.py     Paths (XDG dirs, config.sh, settings.json), button height
-  events.py        In-memory event log (Log window)
-  proc.py          Subprocess wrappers with DEBUG logging
-  safety.py        Account-name validation, exclusive lockfile, verified
-                   unmounts, timestamped .bak backups, memory limits
-  config.py        config.sh defaults (single source of truth), Settings
-                   option table, loading via bash, shell quoting, Lutris import
-  launcher.py      GW2Launcher: overlays, exclusive runs, account lifecycle
-  supervisor.py    Supervisor process: mount, launch Wine, rename window,
-                   guaranteed cleanup
-  queue.py         Queued multi-launch worker, Configure markers, status
-  placement.py     Per-account window placement (capture/apply)
-  tracking.py      Last-launched timestamps + relative-time display
-  windows.py       xdotool helpers: activate, grid layout, monitors
-  gui/
-    dialog.py      Qt Settings dialog (one row per config.sh option)
-    main_window.py Qt main window: list, panels, menu bar, log window
-tests/             pytest smoke tests (no display, no game needed)
-```
 
 ## Development
 
@@ -332,9 +249,17 @@ config is missing — that is the expected behaviour, not a failure.
 * **Grid Layout does nothing:** check `xrandr` sees the monitor and the
   game window is visible to `xdotool` (see Wayland above).
 
+## Acknowledgements
+
+This launcher originated from [nunya83/gw2-alt-gui](https://github.com/nunya83/gw2-alt-gui),
+by nunya83 — the launcher it grew out of — and builds on the approach in
+Iiridayn's [gw2-linux-multibox-launcher](https://github.com/Iiridayn/gw2-linux-multibox-launcher),
+the script that underlies the multibox mechanism. See
+[CHANGES.md](CHANGES.md) for what changed along the way.
+
 ## License
 
-MIT — see [LICENSE](LICENSE). Upstream code by
+MIT — see [LICENSE](LICENSE). It builds on code by
 [nunya83](https://github.com/nunya83/gw2-alt-gui) and
 [Iiridayn](https://github.com/Iiridayn/gw2-linux-multibox-launcher/);
-fork changes are documented in [CHANGES.md](CHANGES.md).
+the project's own changes are documented in [CHANGES.md](CHANGES.md).

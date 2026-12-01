@@ -120,6 +120,34 @@ def test_login_click_state_min_interval():
     assert state.should_attempt(116.0)
 
 
+def test_login_click_state_retry_interval_default():
+    # The default interval is 10 s (GW2_LOGIN_CLICK_RETRY_SECS).
+    state = LoginClickState(deadline_mono=1000.0)
+    assert state.retry_interval_secs == 10
+    assert state.should_attempt(100.0)
+    state.note_attempt(100.0)
+    assert not state.should_attempt(109.0)
+    assert state.should_attempt(110.0)
+
+
+def test_login_click_state_retry_interval_custom():
+    state = LoginClickState(deadline_mono=1000.0, retry_interval_secs=5)
+    assert state.retry_interval_secs == 5
+    assert state.should_attempt(100.0)
+    state.note_attempt(100.0)
+    assert not state.should_attempt(104.0)
+    assert state.should_attempt(105.0)
+
+
+def test_login_click_state_retry_interval_invalid_falls_back():
+    # Missing, unparsable, zero, and negative intervals all fall back
+    # to the 10 s default — never a tight spin, never no retry.
+    for bad in (None, "bogus", 0, -5):
+        state = LoginClickState(deadline_mono=1000.0,
+                                retry_interval_secs=bad)
+        assert state.retry_interval_secs == 10
+
+
 # --- config gate ---
 
 def _fake_launcher(**overrides):

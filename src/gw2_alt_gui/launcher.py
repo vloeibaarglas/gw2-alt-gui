@@ -62,6 +62,11 @@ class GW2Launcher:
             self.grid_screen = 0
         self.grid_ar = str(config.get('GW2_GRID_AR') or "16:9")
         self.auto_click_login = bool(config.get('GW2_AUTO_CLICK_LOGIN', False))
+        try:
+            secs = int(config.get('GW2_LOGIN_CLICK_RETRY_SECS', 10))
+            self.login_click_retry_secs = secs if secs >= 1 else 10
+        except (TypeError, ValueError):
+            self.login_click_retry_secs = 10
         self.game_exe = get_game_exe(self.wine_prefix)
         self.gfx_file = f"GFXSettings.{self.game_exe}.xml"
         self.memory_limit_cmd = build_memory_limit_cmd(config)

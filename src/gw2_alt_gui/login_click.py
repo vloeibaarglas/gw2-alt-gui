@@ -59,7 +59,8 @@ Safety invariants — a click is never a guess:
   when the game window first becomes active (activation refused
   while the user is busy does not burn the deadline). A click that
   leaves the window at the login size is retried, not terminal: at
-  most 3 clicks per launch, each from fresh geometry, 15 s apart.
+  most 3 clicks per launch, each from fresh geometry,
+  GW2_LOGIN_CLICK_RETRY_SECS apart (default 10 s).
 * Success is verified WITHOUT a screenshot: after the click, the
   window is polled until it leaves the 1120x976 login size (the
   game leaves the fixed-size login window for the game window) or
@@ -72,7 +73,7 @@ Safety invariants — a click is never a guess:
   hammered. A refused `windowactivate` makes the desktop mark the
   window "demands attention" (taskbar flash / attention sound); the
   click flow is the only supervisor caller of it, and re-issuing the
-  request every 15 s re-rings that bell. So: skip the request
+  request on every attempt re-rings that bell. So: skip the request
   entirely when the window is already active, issue it at most once
   per attempt, poll the active state a few times with short sleeps,
   and rate-limit requests across attempts (30 s). A window that
@@ -119,7 +120,10 @@ GEOMETRY_TOLERANCE_PX = 8
 # the user is busy does not burn the window).
 LOGIN_CLICK_TIMEOUT_SECS = 120
 # Click attempts at most this often inside the timeout window.
-LOGIN_CLICK_MIN_INTERVAL_SECS = 15
+# Default for GW2_LOGIN_CLICK_RETRY_SECS (config.sh / Settings):
+# the supervisor passes the configured value into LoginClickState,
+# and this constant is what the state falls back to.
+LOGIN_CLICK_MIN_INTERVAL_SECS = 10
 # A click that leaves the window at the login size is retried, at
 # most this many clicks per launch, each from fresh geometry. (A slow
 # login transition is not a miss: the verification below polls for
@@ -145,7 +149,7 @@ ACTIVATION_POLLS = 3
 ACTIVATION_POLL_DELAY_SECS = 0.5
 # ... and across attempts, a windowactivate request is issued at most
 # this often, so a window the user keeps foregrounded does not get
-# its attention bell rung every 15 s for the whole launch.
+# its attention bell rung on every attempt for the whole launch.
 ACTIVATION_RETRY_MIN_SECS = 30
 
 
@@ -526,8 +530,10 @@ def auto_click_config(launcher):
 class LoginClickState:
     """Per-launch-attempt auto-click state: done after a verified
     click, dead after the timeout, and click attempts at most every
-    LOGIN_CLICK_MIN_INTERVAL_SECS so a window that is not the login
-    size does not burn CPU in the supervisor's 5 s hunt loop.
+    `retry_interval_secs` — GW2_LOGIN_CLICK_RETRY_SECS from config.sh
+    (default LOGIN_CLICK_MIN_INTERVAL_SECS = 10 s) — so a window that
+    is not the login size does not burn CPU in the supervisor's 5 s
+    hunt loop.
 
     The timeout counts from when the window first becomes ACTIVE, not
     from first sighting: the supervisor constructs the state with
@@ -542,7 +548,7 @@ class LoginClickState:
     re-ring the desktop's attention bell every attempt.
     """
 
-    def __init__(self, deadline_mono):
+    def __init__(self, deadline_mono, retry_interval_secs=None):
         self.deadline = deadline_mono
         self.done = False
         self.gave_up = False
@@ -551,6 +557,17 @@ class LoginClickState:
         self.activated = False
         self.clicks = 0
         self.last_activate_mono = 0.0
+        # The retry interval comes from config (see launcher); anything
+        # missing, unparsable, or below 1 s falls back to the default
+        # instead of spinning tight or never retrying.
+        try:
+            interval = (float(retry_interval_secs)
+                        if retry_interval_secs is not None
+                        else LOGIN_CLICK_MIN_INTERVAL_SECS)
+        except (TypeError, ValueError):
+            interval = LOGIN_CLICK_MIN_INTERVAL_SECS
+        self.retry_interval_secs = (interval if interval >= 1
+                                    else LOGIN_CLICK_MIN_INTERVAL_SECS)
 
     def note_activated(self, now):
         """First successful activation: anchor the deadline here."""
@@ -561,7 +578,7 @@ class LoginClickState:
     def can_activate(self, now):
         """True when a windowactivate request may be issued (rate
         limit across attempts — a refused request must not re-ring
-        the desktop's attention bell every 15 s)."""
+        the desktop's attention bell on every attempt)."""
         return now - self.last_activate_mono >= ACTIVATION_RETRY_MIN_SECS
 
     def note_activate(self, now):
@@ -576,7 +593,7 @@ class LoginClickState:
     def should_attempt(self, now):
         return (not self.done
                 and (not self.activated or now < self.deadline)
-                and now - self.last_attempt_mono >= LOGIN_CLICK_MIN_INTERVAL_SECS)
+                and now - self.last_attempt_mono >= self.retry_interval_secs)
 
     def note_attempt(self, now):
         self.last_attempt_mono = now
