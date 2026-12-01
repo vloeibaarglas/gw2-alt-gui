@@ -121,6 +121,19 @@ def supervisor_main(name, config_data):
 
         log_file = launcher.runtime_dir / f"{name}.log"
 
+        def sup_log(message):
+            """Supervisor message: print to the terminal AND append to
+            the per-account log file. The Wine log is truncated once
+            per attempt below, so callers must only log after the game
+            process has started. Never raises: a failed append must
+            not take down the supervisor."""
+            print(message)
+            try:
+                with open(log_file, "a") as f:
+                    f.write(message + "\n")
+            except Exception:
+                pass
+
         saw_any_window = False
         for attempt in range(2):  # retry once on a nonzero game exit
             with open(log_file, "a" if attempt else "w") as log:
