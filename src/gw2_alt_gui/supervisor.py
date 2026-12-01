@@ -79,6 +79,26 @@ def _is_game_window(wpid, game_exe):
     wanted = game_exe.lower()
     return any(name.lower() == wanted for name in exes)
 
+def _window_search_pattern(name):
+    """xdotool --name regex for the hunt: the login window before AND
+    after this supervisor renames it.
+
+    The hunt loop renames the window it finds to
+    "Guild Wars 2 - <name>" on first sighting, then keeps hunting
+    every 5 s until the click is done or given up — so a retry needs
+    to find the RENAMED window again. The old exact pattern
+    "^Guild Wars 2$" never matched after the rename, which silently
+    killed every retry: the click state said "retrying (click 1 of
+    3)" but the loop never re-found the window, so maybe_click_login
+    was never called again and the account sat at login forever.
+    The optional group matches only this account's renamed window —
+    another account's "Guild Wars 2 - <other>" does not match — and
+    the ancestry check still disambiguates ownership, so including
+    the renamed name cannot steal another account's window.
+    """
+    return f"^Guild Wars 2( - {re.escape(name)})?$"
+
+
 def supervisor_main(name, config_data):
     """
     This function runs in a separate process detached from the GUI.
@@ -212,7 +232,7 @@ def supervisor_main(name, config_data):
                     # Reverse Search: Find Windows -> Check Session
                     # 1. Find all visible GW2 windows
                     try:
-                        out = check_output_cmd(["xdotool", "search", "--onlyvisible", "--name", "^Guild Wars 2$"], text=True, stderr=subprocess.DEVNULL)
+                        out = check_output_cmd(["xdotool", "search", "--onlyvisible", "--name", _window_search_pattern(name)], text=True, stderr=subprocess.DEVNULL)
                         window_ids = out.strip().splitlines()
                     except subprocess.CalledProcessError:
                         window_ids = []
