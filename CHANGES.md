@@ -1,179 +1,773 @@
-# Fixed copy — change log vs upstream
+# Change log — mirrors the git log
 
-Built 2026-11-25 from nunya83/gw2-alt-gui @ `d286f79` and
-Iiridayn/gw2-linux-multibox-launcher (506-line `gw2-alt.sh`). Every item
-below maps to the fix plan at
+This file mirrors `git log main`, newest first. Each section is one
+commit, headed with its short hash and date; the body is what that
+commit did, in the same words the commit message uses where it matters.
+The `88fdc5e` section condenses the 18 pre-squash fork commits (the
+squash is a single commit in the log, so the per-commit breakdown
+lives only here).
+
+On 2026-12-01 the history was selectively squashed: the
+template-matching auto-click detour (`6ff2eb6`, `6f584f6`), the old
+screenshot (`7df9c32`), the click-robustness commit (`07c1ffc`,
+whose content was already inside the geometric-click commit), the
+`95f0683` merge, and the five hash/date bookkeeping commits were
+collapsed into the commits that replaced them. The tree is identical
+to the pre-squash main except for this file.
+
+## af59381 — Configurable LOG IN retry interval, slim README, standalone framing (2026-12-01)
+
+Three things, one branch (all three touch the README).
+
+Retry interval is a config option now: GW2_LOGIN_CLICK_RETRY_SECS,
+default 10 s (was a hardcoded 15 s constant). It follows the
+GW2_AUTO_CLICK_LOGIN pattern exactly — CONFIG_DEFAULTS entry (so an
+old config.sh gets it appended with the default), tail-block comment,
+load_config parsing (unparsable / zero / negative fall back to 10 s),
+a Settings-dialog int row (1–120 s), and a launcher attribute
+(login_click_retry_secs) plumbed into LoginClickState, which falls
+back to the 10 s constant when the value never reaches it. Nothing
+else changed: the 15 s post-click verify poll, the 30 s activation
+rate limit, the 3-click budget, and the 120 s deadline are untouched.
+
+README rewritten slim (342 -> 265 lines): what the launcher is,
+install/run, first run, the config table, first login, multiboxing,
+no stored credentials, a short auto-click paragraph, Wayland, dev,
+troubleshooting, credits, license. All mechanism detail moved to
+the new ARCHITECTURE.md (package layout, processes, data on disk,
+config system, launch flow, exclusive runs, window handling, the
+full auto-click mechanism, single instance, GUI, safety, Wayland,
+testing) — every claim verified against the code; nothing was
+deleted, nothing invented.
+
+The project is no longer presented as a fork of nunya83: the "fork
+of nunya83/gw2-alt-gui" framing is gone from the README (and from
+ARCHITECTURE.md's background section), replaced by an
+Acknowledgements section crediting nunya83 — author of gw2-alt-gui,
+the launcher this project originated from — and Iiridayn — author
+of the gw2-linux-multibox-launcher script it builds on. CHANGES.md
+history is untouched. (Detaching the fork on GitHub is a separate,
+GitHub-side action; nothing here changes remotes or repo settings.)
+
+The embedded screenshot is fresh: images/user_interface_pyside6.png
+is now the redesigned UI (dark theme, 21 accounts), so the standing
+"pre-redesign screenshot" note is gone too.
+
+Tests: config (option present / auto-append / parse incl. invalid
+fallbacks), LoginClickState (default 10, custom 5 respected, invalid
+falls back), launcher attribute (default / custom / bogus / zero /
+negative).
+
+## 7bf99c7 — Check the stacking order before clicking LOG IN (2026-12-01)
+
+The geometric click had one hole left: nothing verified the click
+point was actually visible. A covered window keeps its geometry,
+so neither the activation nor the movement check could see
+occlusion — and a real pointer click lands on whatever is topmost
+at those coordinates, so a window covering the LOG IN button would
+have taken the click instead of the game.
+
+Fix: immediately before the click, and on the exact point that
+will be clicked, the attempt now reads the root window's
+_NET_CLIENT_LIST_STACKING (EWMH, bottom-to-top) and walks down
+from the top to the game window. The first window above the game
+window whose rectangle contains the click point is the coverer:
+no click happens, and the log names it ("LOG IN button covered by
+'Firefox' (window 777); will retry") — a "not yet", retried on
+the next attempt, which re-raises and re-checks. Only windows
+that can actually cover the point count: minimized windows
+(_NET_WM_STATE_HIDDEN) and windows on another virtual desktop are
+skipped, while sticky windows (_NET_WM_DESKTOP 0xFFFFFFFF, on all
+desktops) count. No second windowactivate is issued inside the
+check — the raise already happened in _ensure_active, and
+re-raising would bypass its 30 s rate limit and re-ring the
+attention bell. The check is cheap: only windows above the game
+window are inspected, the walk stops at the first coverer, and
+only a window whose rectangle actually contains the point costs a
+state/desktop read.
+
+Fail open, by design: an unreadable stacking list (xprop missing,
+property absent, unparsable), a game window absent from it, or an
+unreadable per-window state all mean "no coverer found" and the
+click proceeds exactly as before, with nothing extra logged.
+Native Wayland windows do not appear in X11's stacking list, so a
+Wayland window covering the button cannot be detected by this
+check — documented in the module docstring and the README; the
+raise + retry + size verification still bound that case.
+
+Nineteen tests in tests/test_login_click_stacking.py (stub X11
+world): uncovered / coverer above / coverer below / not
+overlapping / hidden / other desktop / sticky / topmost wins /
+stacking unreadable / game absent from the list / check uses the
+final click point (both directions) / name unreadable falls back
+to the window id, plus parsing unit tests for the stacking list,
+current desktop, and window visibility.
+## 51b520c — Fix: the hunt must find the RENAMED window, or clicks never retry (2026-11-30)
+
+The geometric click's first miss logged "retrying (click 1 of 3)"
+and then nothing — no second attempt, ever. Root cause: the hunt
+loop renames the window it finds to "Guild Wars 2 - <name>" on first
+sighting, but the hunt searched `xdotool search --name "^Guild Wars
+2$"` — an exact match that never matches again after the rename. So
+on every later 5 s pass the supervisor found no window, skipped the
+click block entirely, and the retry state sat there forever; the
+"gave up" path never fired either, because maybe_click_login was
+never called again to check the deadline. A confirmed first click
+hid the bug — it sets done and the loop idles correctly — which is
+why the single-account test passed and only a multi-account launch
+with a miss exposed it.
+
+Fix: the hunt now searches `_window_search_pattern(name)` —
+`^Guild Wars 2( - <name>)?$` — matching the login window before and
+after the rename. The optional group matches only this account's
+renamed window (another account's "Guild Wars 2 - <other>" does not
+match), and the PID-ancestry check still disambiguates ownership, so
+including the renamed name cannot steal another account's window.
+Four tests: unrenamed matches, own renamed matches, other accounts
+rejected (including the "alt" / "alt34" prefix traps), name escaped.
+
+## 809b16a — Fix unreadable text under the forced-light theme (2026-12-01)
+
+Jerry, on CachyOS with View → Theme → Light: the menu bar text was
+white and unreadable, same for the "Accounts" title, and the Filter
+input kept a dark background. Root cause, one mechanism for all three:
+the stylesheet set `color: $text` only on `QPushButton`, and
+`QMainWindow, QDialog` set a background but no foreground — so every
+other piece of text was painted from the application palette, which on
+Jerry's dark desktop is white, on top of the forced-light background.
+
+- Menu bar: `QMenuBar` / `QMenuBar::item` now carry `color: $text`,
+  and the dropdown `QMenu` finally has rules at all (surface
+  background, theme text, selected-item and separator styling).
+- "Accounts" title (and the Settings dialog's row labels and title,
+  and message-box text): a plain `QLabel { color: $text; }` rule, plus
+  `color: $text` on `QMainWindow, QDialog` so the foreground cascades.
+  The ID rules (`#muted`, `#hint`, `#section`, `#badge`) still win for
+  their roles.
+- Filter input: new `QLineEdit` rule — `background: $input_bg` (white
+  on light schemes, card surface on dark ones), `color: $text`. Only
+  QLineEdit is styled; QComboBox/QSpinBox stay native so they keep
+  their arrows (see the theme.py docstring).
+- Audit, same class of bug: the Event Log (`QTextEdit#log`) had a
+  surface background but no colour, so its plain-text lines were
+  palette-white on light — now `color: $text`. The tree cells already
+  paint with `theme.text` via the delegate, the header/sidebar/footer
+  labels already use `$muted`, and buttons already use `$text`, so
+  those needed nothing. The fixes are all scheme-driven, so the
+  mirror case (forced-Dark on a light desktop) is fixed the same way.
+- Left as-is on purpose: dialog combo boxes and spin boxes keep their
+  native dark pill + white text under a forced-light theme — readable,
+  just not white; styling them would drop their native arrows. The
+  Filter placeholder ("Filter accounts…") is still the desktop
+  palette's placeholder grey on white — a hint, not body text.
+- Tests: new `tests/test_theme_stylesheet.py` (Qt-free, reads the
+  `_QSS` string from theme.py's source — PySide6 cannot be imported
+  here): asserts the menu-bar / label / log / input rules exist and
+  that every `$variable` in the template is supplied by
+  `stylesheet()`. 98 tests pass, ruff clean.
+
+## 6923712 — Single-instance guard: a second copy refuses to start (2026-12-01)
+
+The GUI launcher now takes a non-blocking exclusive `fcntl.flock` on
+`launcher.lock` in the runtime dir (`GW2_ALT_RUNTIME_DIR`, default
+`~/.cache/gw2alts/`) and holds it for the whole process lifetime. A
+second launch prints "Another copy of gw2-alt-gui is already running.
+Use the running launcher window." to stderr and exits 1 instead of
+opening another window. The lock lives in a new Qt-free module
+(`src/gw2_alt_gui/single_instance.py`), taken in `__main__.py` after
+config is loaded and before any window is created. No stale lock is
+possible: the kernel releases the flock when the holder dies, and the
+PID written into the lock file is diagnostics only — this is not the
+O_EXCL + PID scheme in `safety.ExclusiveLock`, which stays reserved
+for exclusive base-prefix operations. The fd is O_CLOEXEC so the
+long-lived supervisor children the launcher spawns cannot inherit it
+and keep the lock alive after the GUI dies. Bypassed paths:
+`--supervisor` (per-account children the launcher itself spawns),
+`--help` never takes the lock. If the lock file
+cannot be set up at all (unwritable runtime dir), the launcher warns
+on stderr and starts unguarded rather than refusing to launch — the
+guard is best-effort, and the launcher needs that dir writable for
+its core work anyway. No attempt is made to raise or activate the
+already-running window.
+
+## 0b43804 — Reflow the menu bar; View → Theme (System / Light / Dark) (2026-12-01)
+
+The menu bar now follows Jerry's structure — Accounts, Layout,
+Settings, View — with every old item moved, none dropped:
+
+- **Accounts:** Add account… / Rename… / Delete… · Select all /
+  Select running / Clear selection (same slots as the footer
+  quick-selects, which stay).
+- **Layout:** Save window position / Reset window position (were
+  Placement → Capture / Clear Placement) · Grid layout (sidebar
+  button, same handler).
+- **Settings:** Settings… / Open config.sh (were Config → Settings /
+  Edit Config).
+- **View:** Refresh / Event log (were View → Refresh / Log) · Filter
+  accounts (focuses the header filter box and selects its text, so
+  typing replaces it) · Theme ▸ System / Light / Dark.
+
+Theme is new behaviour, not just a menu move. The choice persists as
+`GW2_THEME` in config.sh (`"system"` | `"light"` | `"dark"`, default
+`"system"`; old configs get it appended by `ensure_config_complete`,
+unknown values fall back to `"system"` in `load_config`). It applies
+live on selection — no restart — via `apply_theme()`, which rebuilds
+the `Theme`, re-applies the stylesheet to the window and any open
+Settings / log dialogs, re-points the list delegate at the new theme
+object, and re-renders. It is read at startup from the loaded config,
+and the submenu is a radio group with exactly one item checked. The
+same choice is in the Settings dialog (new generic `"choice"` kind,
+a non-editable combo holding value/label pairs). A theme saved from
+the dialog also applies live: `reload_config()` now applies the theme
+when the saved value differs. Forcing Light / Dark is real, not a
+flag: `Theme(scheme=...)` bases the neutrals on a fixed light
+(`#eff0f1` / `#232627`) or dark (`#31363b` / `#fcfcfc`) palette
+instead of the application palette, while the accent shades still
+branch on light/dark as before. The scheme vocabulary
+(`THEME_SCHEMES`, `normalize_theme_scheme`) lives in the Qt-free
+`constants.py`, so config.py and the tests use it without importing
+Qt. README updated (new menu names, Theme bullet).
+
+## c3293a0 — Geometric LOG IN click: fixed offset in the 1120x976 login window, no screenshot (2026-12-01)
+
+The login window is always fixed-size 1120x976 (min == max) and the
+login form has not changed in a decade, so the click is just window
+measurement plus a fixed fractional offset — no screenshot, no image
+matching, nothing to calibrate, and no matching step to fail on a
+multi-account launch.
+
+- The offset is measured from Jerry's real captures, not guessed,
+  and expressed as fractions of the window size: the white "LOG IN"
+  text centre in the black capture is (122, 584); the orange button
+  face in the art screenshot maps to (129.5, 585) in the same
+  1120x976 coordinates (the white screenshot is a crop of the window
+  at offset (35, 198) — confirmed by the input fields and the
+  progress bar landing on exactly the same rows under that shift).
+  The fractions (x = 122/1120, y = 584/976) reproduce (122, 584)
+  exactly at the gated size, in the middle of a ~137 px wide
+  clickable face, and the click applies them to the live geometry.
+  The old stripped fraction (0.105w/0.634h, y=619) was NOT reused:
+  its y is 34 px below the measured button. The fractions are for
+  robustness of the click math, not a licence to click other-sized
+  windows: the 1120x976 size gate still applies.
+- Click ONLY when the window is the 1120x976 login window (8 px
+  tolerance, the one xdotool geometry has always carried), active,
+  and freshly measured; abort if it moved since the check. The
+  patcher needs no size test: the supervisor already tells patcher
+  from game by the owning process's cmdline (Gw2.exe vs
+  Gw2-64.exe), and Jerry's flow has no separate patcher window.
+- Verification without a screenshot: after the click, the window
+  size is polled until it leaves 1120x976 (the game leaves the
+  fixed-size login window) or 15 s pass; a window still at the
+  login size retries, max 3 clicks per launch, 15 s apart. A window
+  that is gone entirely counts as left. Same 120 s deadline from
+  first successful activation, same activation rate-limit.
+- The beep: a refused `windowactivate` (focus-stealing prevention
+  while the user is busy) marks the window "demands attention", and
+  re-issuing that request every 15 s re-rings the desktop's
+  attention bell. The request is skipped entirely when the window
+  is already active, issued at most once per attempt and then
+  polled for effect, and rate-limited across attempts (30 s).
+- Retries, bounded: a click whose post-click check still sees the
+  button is no longer terminal. The settle before verification is
+  3 s, so a slow login transition is not mistaken for a miss, and a
+  still-visible button retries from fresh geometry, at most 3
+  clicks per launch. After 3, the launch gives up with the
+  saved-login hint.
+- Geometry is re-read immediately before the click and the attempt
+  aborts (no click) if the window moved, so a click never lands at
+  stale coordinates. Log lines name the window geometry the click
+  coordinates were derived from, so the log can check the math.
+- Supervisor messages go to the terminal AND the per-account log
+  via `sup_log()` (the `disabled` line is emitted after the first
+  game launch so the log's once-per-attempt truncation cannot wipe
+  it). The GUI Log window still only shows GUI-process events.
+  Behind `GW2_AUTO_CLICK_LOGIN` (default off). 81 tests pass, ruff
+  clean.
+
+## 87b9c5f — Refactored GUI design: theme, filter, sidebar, Settings cards (2026-12-01)
+
+Jerry's refactored design for the main window and Settings dialog,
+folded in as-is (files supplied by him). New module
+`src/gw2_alt_gui/gui/theme.py`: one palette-derived colour set and one
+stylesheet, so the launcher follows the desktop's light/dark scheme
+instead of forcing its own; only the green/amber/blue/red accents are
+fixed. Inputs (line edits, spin boxes, combos, check boxes) are left
+native on purpose — styling their box model through QSS drops Qt's
+native arrows and indicators.
+
+- **Main window** (`gui/main_window.py`, rewritten): filter box +
+  Add account in the header, live summary ("N accounts · M running ·
+  K queued") under the title, action sidebar as a card
+  (232–300 px, Launch / Windows / Maintenance sections, 38 px rows),
+  footer with hint/selection info and Select all / Running / Clear
+  quick-selects. Status is a coloured dot (green running, amber
+  queued, blue mounted, muted stopped) painted by a custom delegate,
+  which also elides long text and keeps the 38 px row height through
+  the 2-second refresh. Columns: Account stretches, Status / Last
+  launched are Fixed, sized from the font in `_fit_columns`
+  ("Running (Configure)" + dot + padding, "59 minutes ago" + padding)
+  — no Stretch on Last launched, no hard-coded pixel widths. The
+  Last launched cell is still relative-only; the absolute time lives
+  in the tooltips, unchanged. The splitter handle is a 12 px invisible
+  gutter, stretch factors (list 1, sidebar 0). All handlers, the menu
+  bar, the log window, double-click-to-focus, and the Wayland warning
+  are unchanged behaviourally (verified by diff: every handler body
+  identical modulo whitespace).
+- **Filter**: substring match on the account name (case-insensitive).
+  Hidden rows are deselected immediately, and Select all / Running
+  act on visible rows only, so a bulk action can never hit an account
+  the user cannot see. Launching uses the current selection, which
+  can only ever contain visible rows.
+- **Settings dialog** (`gui/dialog.py`, rewritten): options grouped
+  into cards by section, fixed control widths (text 300 / aspect 150
+  / number 110, 32 px inputs), restart options shown as a badge
+  instead of "(restart)" in the label. A `_NoWheelUnlessFocused`
+  event filter stops the mouse wheel silently editing a spin box or
+  combo the cursor passes over inside the scroll area. The save path
+  (read / validate / write / reload into the running launcher) is
+  unchanged — `_read_row`, `_formatted`, `_plain`, `_save` identical
+  modulo whitespace.
+- **Superseded layout work removed, not kept in parallel**: the
+  `_PaddedItemDelegate` + 16 px buffer, `ACTIONS_PANEL_MAX_WIDTH`,
+  all-`ResizeToContents` columns, and the 6 px splitter handle from
+  the layout-scaling fixes are gone, replaced by the delegate +
+  `_fit_columns` + sidebar cap above. Buttons are no longer fixed at
+  `BUTTON_HEIGHT` (30 px); heights come from the theme stylesheet
+  (34 px min-height, 26 px for link buttons). The old status bar is
+  gone — its summary lives in the header now. `status_summary()` in
+  `queue.py` and `BUTTON_HEIGHT` in `constants.py` are unreferenced
+  after this change and left in place.
+- The embedded screenshot in the README still shows the
+  pre-redesign UI and needs a fresh CachyOS capture.
+- 55 tests pass, ruff clean. The GUI is verified by compile + ruff +
+  diff review only — it is not importable headlessly in this sandbox
+  (no Qt EGL libs), so the new layout still needs one look on
+  CachyOS.
+
+## f5e0bd4 — Identify the game window by process cmdline, not size; hunt for the life of the game (2026-12-01)
+
+Root cause, confirmed live by Jerry: the login window itself is
+fixed-size — `xprop` reports minimum 1120x976 AND maximum 1120x976 —
+so the old `_is_game_window()` heuristic (min==max = patcher, skip)
+rejected the real game window every time. The window appeared ~3-5 s
+after launch, well inside the hunt, so this was never a timing
+problem; xdotool found the window on every poll and the supervisor
+skipped it, with nothing in the log to show for it.
+
+- **Game vs patcher is now decided by the owning process's cmdline.**
+  `_is_game_window()` reads `/proc/<window-pid>/cmdline` and accepts
+  the window iff it names the game exe (`Gw2-64.exe`,
+  case-insensitive). The patcher is a different wine process
+  (`Gw2.exe`), so the cmdline discriminates them; size cannot. Only
+  the window PID's own cmdline is checked — patcher and game are
+  siblings under the same Proton/umu tree, so ancestor cmdlines are
+  shared and don't discriminate. An unreadable cmdline, or one
+  naming no `.exe`, never skips the window: skipping a real game
+  window is the failure; accepting a patcher only risks a cosmetic
+  rename, which is logged and harmless.
+- **The hunt has no time cap any more.** The old loop ran 36 x 5 s =
+  180 s and then never looked for a window again while the game kept
+  running. It now polls for as long as the game process is alive;
+  once the window is found and rename + placement are done, it idles (sleep + proc check) until
+  exit. The retry-once-on-nonzero-exit structure, pid-file
+  behaviour, and rename/placement-once-per-attempt are unchanged.
+- **The silence is gone.** A first-sighting line (`Found game window
+  <wid> for <name>.`) goes to the terminal AND `<name>.log` via
+  `sup_log`; a skipped window logs once per attempt with the wid and
+  the cmdline exe it runs (`Skipped non-game window ...: process
+  runs Gw2.exe (not Gw2-64.exe).`); an ancestry miss logs once per
+  attempt with wid/pid/target pid; and the "xdotool never saw a
+  window" warning now goes through `sup_log` instead of a bare
+  `print`, so it lands in the file too.
+- Tests: new `tests/test_supervisor.py` (cmdline parsing on fake
+  bytes, match / case-insensitive match / patcher / unreadable) — 55 tests pass, ruff clean.
+
+## 7e0f58c — Compact Last Launched column to relative time only (2026-12-01)
+
+The three columns still filled ~50% of the screen after the layout
+fixes, and the width was content width: every Last Launched cell
+rendered the relative time PLUS the absolute timestamp, e.g.
+"3 hours ago (11/30/26, 3:39 PM)" — ~235 px at the widest, against
+~130 px for Status ("Running (Configure)") and ~120 px for Account
+Name (header-dominated). Measured with DejaVu Sans 13 px, before
+~520 px total, after ~390 px.
+
+- The cell shows the relative time only now: "just now",
+  "3 hours ago", "2 days ago", "Never"
+  (`tracking.format_last_launched`). The stamp building moved into
+  `format_last_launched_absolute()` ("11/30/26, 3:39 PM", None when
+  never launched), reused by the tooltips.
+- The exact time lives in the tooltips instead: the Status-column
+  tooltip keeps its placement line and gains the absolute time as a
+  second line ("Window: 1920x1080+0+0\nLast launched: 11/30/26,
+  3:39 PM"), and hovering the Last Launched cell shows it too.
+- No panel constraint added: after the shortening the columns are
+  ~390 px of genuine content, and the panel stretching past that is
+  empty space at the tree's right edge by design (splitter stretch
+  factors from `76ef6f2`). Capping the list widget would strand dead
+  space in the window — the actions panel is capped at 240 px, so
+  spare width would have nowhere to go. No column mode changed
+  (all three stay `ResizeToContents`), the 16 px buffer stays, the
+  `.launched` stamp data and its write/read rules are untouched —
+  display only.
+- Tests: `tests/test_tracking.py` updated to the relative-only cell
+  text, plus a test that the cell contains no parenthesis and one
+  for the absolute stamp format. README Last Launched line updated.
+
+## 76ef6f2 — Layout scaling fixes: cap actions panel, buffer auto-sized columns, draggable splitter (2026-12-01)
+
+Three window-scaling complaints from Jerry running the merged main
+on CachyOS, all in `gui/main_window.py`:
+
+- **Right-side buttons no longer stretch with the window.** The
+  actions panel now has a maximum width of 240 px
+  (`ACTIONS_PANEL_MAX_WIDTH`): widest button label "Configure (first
+  login)" measures ~139 px in DejaVu Sans 10pt (a wide metric) +
+  5 px button padding each side + ~4 px frame + ~11 px group-box
+  margin each side + 10 px panel margin ≈ 185 px, rounded up to 240
+  for larger fonts / HiDPI rounding. Buttons stay full panel width
+  *within* the capped panel. Splitter stretch factors are now
+  (tree 1, actions 0), so extra window width goes to the list.
+- **Auto-sized columns get breathing room.** Status was hugging its
+  text. A `_PaddedItemDelegate` now adds 16 px
+  (`TREE_COLUMN_BUFFER_PX`) to every cell's size hint — the buffer
+  lives in the size hint ResizeToContents measures, so it survives
+  the 2-second status refresh and every content change with no
+  widths re-applied by hand. The header gets 8 px per side via
+  `QHeaderView::section` stylesheet padding, which feeds the
+  header's section size hint the same way. No hard-coded column
+  widths anywhere.
+- **Last Launched no longer eats the spare width, and the divider
+  is draggable again.** Column 2 changed from `Stretch` to
+  `ResizeToContents` (sized to its longest "x ago (date, time)"
+  string + the same buffer), so leftover space sits empty at the
+  tree's right edge instead of inside the column. The splitter
+  handle is now 6 px wide (Qt's 1 px default is near-impossible to
+  grab — the likely reason the panel felt frozen), with opaque
+  resize and `childrenCollapsible` off so neither panel can be
+  dragged away to nothing. The actions panel's floor is its
+  content-derived minimum (~190 px), which is what the divider
+  stops at on that side; initial split is [800, 240].
+- 45 tests pass, ruff clean.
+
+## fb02e0f — Login-click follow-ups: supervisor lines to per-account log, auto-sized columns (2026-12-01)
+
+Two small fixes, landed ahead of the auto-click feature:
+
+- **Supervisor messages now reach the per-account log.** New
+  `sup_log()` helper in `supervisor.py` prints AND appends to
+  `<name>.log` (append-only, never truncates, never raises). The
+  GUI Log window still only shows GUI-process events — supervisor
+  messages cannot appear there; README says so.
+- **Account-list columns auto-size.** The Account Name column used
+  `Stretch` plus fixed 200/250 px Status / Last Launched columns, so
+  the name column ate all the extra width. At this commit Account
+  Name and Status are `ResizeToContents` and Last Launched is
+  `Stretch`, so the leftover width goes to the date column. (The
+  next commit, `76ef6f2`, changed Last Launched to
+  `ResizeToContents` too — the Stretch left a giant gap inside the
+  column.)
+- 45 tests pass, ruff clean.
+
+## 592e4d9 — Remove Delay (s) field from the UI; delay comes from config only (2026-12-01)
+
+- The Launch-panel Delay (s) field is gone: it was only a per-batch
+  override of `GW2_LAUNCH_DELAY`, and the delay now comes from
+  `config.sh` alone. Run always passes `GW2Launcher.launch_delay`
+  (`GW2_LAUNCH_DELAY`, default 5, clamped >= 0) to the queue.
+  Change the delay in Config → Settings or by editing `config.sh`;
+  a Settings save still reloads it into the running launcher with
+  no restart.
+- Deleted `delay_input` (the QLineEdit) and `sync_delay_field()` from
+  the main window, and the re-sync call in the Settings dialog's save
+  path. `enqueue_launches()` and the queue worker are unchanged — the
+  caller now always passes the config value.
+- Wording updated in `CONFIG_DEFAULT_COMMENTS`, the Settings-dialog
+  help text for `GW2_LAUNCH_DELAY`, the `load_settings` comment, and
+  the README queued-launching paragraph. The fork entry below still
+  describes the field as it used to work; that is history.
+- Tests: new `tests/test_launcher.py` — `launch_delay` tracks
+  `GW2_LAUNCH_DELAY` (custom value, 5.0 default, negative clamped
+  to 0, garbage falls back to 5.0). 45 tests pass, ruff clean.
+
+## c16d89c — README: uv is recommended, not the only way to run; drop old-code language (2026-11-30)
+
+- uv is the recommended path, but any Python 3.11+ environment with
+  PySide6 works (`pip install -e .`, then `gw2-alt-gui` or
+  `python -m gw2_alt_gui`). Removed the "only entry point" claim and
+  the notes about the old script / Tkinter fallback; same cleanup in
+  the CHANGES.md UV-refactor section below. No code change.
+
+## 3697bf9 — Fix Settings booleans: unchecking a checkbox now records a change (2026-12-01)
+
+- `format_option_value()` formatted every bool as `"1"` because the
+  dialog passes plain values as the strings `"1"`/`"0"` and `"0"` is
+  truthy in Python, so unchecking a non-optional bool
+  (`WINEESYNC`, `WINEFSYNC`, `WINE_LARGE_ADDRESS_AWARE`,
+  `__GL_SHADER_DISK_CACHE` / `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP`,
+  `GW2_DISABLE_WAYLAND_WARNING`) silently recorded no change.
+  String values are now interpreted explicitly. Adds a regression
+  test. 43 tests pass, ruff clean.
+- This fixes the issue the refactor entry below used to list as a
+  known latent issue "deliberately not fixed here".
+
+## 1019d5a — Verify UV refactor: no-Tkinter regression test, README xprop + Tk note (2026-12-01)
+
+- Adds the `test_no_tkinter_references` test the refactor brief
+  required (it was missing: 41 tests, none of them grep-level).
+  Fixes two README gaps found on re-verification: xprop was a
+  requirement but unlisted, and the Tkinter-fallback removal had no
+  one-line note. Corrects the CHANGES.md claim that the README "no
+  longer references Tkinter".
+- Independent re-verification of `0c2c19d`, all passing: `uv lock
+  --check` + `uv sync` clean; 42 pytest pass, ruff check clean,
+  compileall clean; `gw2-alt-gui --help` exits 0; supervisor dispatch
+  needs no Qt. AST inventory old-vs-new: only Tk-only names dropped
+  (`GW2TkWindow`, `SettingsDialogTk`, `_ToolTip`, `_cancel`/`_hide`/
+  `_show`, `create_widgets`, `get_selected_list`);
+  `reload_launcher_config` moved to `GW2Window.reload_config()`;
+  `get_monitors`, `update_batch_worker`, `is_valid_account_name` all
+  verified live and kept. Generated `config.sh` tail byte-identical
+  old vs new. No `tkinter`/`USE_PYSIDE`/`--tk`/`Tk` references in
+  `src/` or README (one deliberate capital-T "Tkinter" in the README
+  removal note).
+
+## 0c2c19d — Refactor gw2-alt-gui into a uv project with modules; drop Tkinter fallback (2026-12-01)
+
+Single 3,166-line `gw2-alt-gui.py` becomes the `gw2_alt_gui` package
+under `src/`, with declarative `pyproject.toml` + `uv.lock` and a
+`gw2-alt-gui` console script. No behaviour change for valid accounts
+on a working setup; the entry point and the code layout change,
+everything the launcher does does not.
+
+### UV project
+
+- `pyproject.toml` (declarative): `[project]` name `gw2-alt-gui`,
+  `requires-python >=3.11`, dependency `PySide6`,
+  `[project.scripts] gw2-alt-gui = "gw2_alt_gui.__main__:main"`,
+  hatchling build, `[tool.ruff]` + `[tool.pytest.ini_options]`;
+  `uv.lock` committed; `.python-version` pins 3.12; `.gitignore` covers
+  `.venv/`, `__pycache__/`, `*.pyc`.
+- Entry point: run `uv sync && uv run gw2-alt-gui` (or
+  `uv run python -m gw2_alt_gui`). Any Python 3.11+ environment with
+  PySide6 installed works too (`pip install -e .`, then `gw2-alt-gui`).
+  The launch queue spawns supervisors as
+  `python -m gw2_alt_gui --supervisor <name>` instead of re-execing a
+  script path, so it works from the installed console script too.
+- `__main__.py` dispatches `--supervisor` before importing Qt, so the
+  supervisor process imports no GUI toolkit at all. `--help`
+  prints usage and exits 0 without touching a display.
+
+### Modules (`src/gw2_alt_gui/`, src layout)
+
+- `constants.py` — paths, `BUTTON_HEIGHT`, `DEBUG`.
+- `events.py` — in-memory event log.
+- `proc.py` — subprocess wrappers with DEBUG logging.
+- `safety.py` — account-name validation, `ExclusiveLock`,
+  `safe_unmount`, `backup_existing`, memory-limit command.
+- `config.py` — config defaults, Settings option table, `load_config`,
+  `settings.json` load/save, shell quoting, Lutris import. It never
+  imports Qt: the Lutris prompt goes through `ensure_config_exists()`
+  callbacks supplied by `__main__`, and the Settings-save reload moved
+  to `GW2Window.reload_config()` (it builds a `GW2Launcher`, which
+  `config.py` cannot import without a cycle).
+- `launcher.py` — `GW2Launcher` + `get_drive` / `get_game_exe`.
+- `supervisor.py` — `supervisor_main`, `_is_game_window`.
+- `queue.py` — launch queue + worker, Configure markers, status helpers,
+  `update_batch_worker`.
+- `placement.py` — window placement capture/apply.
+- `tracking.py` — last-launched record/read/format.
+- `windows.py` — xdotool helpers, `get_monitors`, grid layout.
+- `gui/dialog.py` — Qt `SettingsDialog` only.
+- `gui/main_window.py` — Qt `GW2Window` only.
+- `tests/` — pytest smoke tests that run with no display and no game
+  (validation, shell-quote round-trip, defaults single-source, geometry
+  parsing, last-launched formatting). 41 tests pass, ruff clean.
+
+### Removed
+
+- **GUI is Qt (PySide6) only:** PySide6 is the only GUI and a hard
+  dependency.
+- **Duplicated config defaults removed:** `CONFIG_TAIL_DEFAULTS` listed
+  the same five options as `CONFIG_DEFAULTS` with a comment begging to
+  keep them in sync. One list is now the source of truth;
+  `CONFIG_TAIL_NAMES` holds only the tail option *names*, and
+  `_config_tail_lines()` renders their values from `CONFIG_DEFAULTS`.
+  Generated `config.sh` output is byte-identical.
+- **`reload_launcher_config()` removed from `config.py`** (moved, not
+  dropped): it built a `GW2Launcher`, which would have made `config.py`
+  import `launcher.py` while `launcher.py` reads config paths — a cycle.
+  The same code now lives as `GW2Window.reload_config()`.
+
+### Kept, verified live (not dead code)
+
+- `get_monitors()` — called by `perform_grid_layout()`; kept in
+  `windows.py`.
+- `update_batch_worker()` — called by both GUIs' Update action; kept in
+  `queue.py`.
+- `is_valid_account_name()` — called by `GW2Launcher.list_accounts()`
+  to skip planted bad names; kept in `safety.py`.
+- `check_reqs()` — called at GUI startup and supervisor startup; kept.
+- Lutris auto-detect, all safety fixes, queued launching, placement,
+  last-launched, event log, menu bar, Settings dialog, grid layout,
+  config auto-append, memory limits, `_addons` support, retry-once.
+- `settings.json` filename and `config.sh` format unchanged, so
+  Jerry's existing placement data and config keep working.
+
+## 88fdc5e — Fork gw2-alt-gui: safety fixes, queued launching, placement, last-launched, redesigned UI, config-first settings (2026-11-30)
+
+One squashed commit of all fork work on top of upstream `d286f79`
+(nunya83/gw2-alt-gui). Built 2026-11-25 from nunya83/gw2-alt-gui @
+`d286f79` and Iiridayn/gw2-linux-multibox-launcher (506-line
+`gw2-alt.sh`); the fix plan and audit it implements live at
 `~/workspace/goals/gw2-multi-alt-launcher-fixed-copy/files/fix-plan.md`
-and the audit at `~/workspace/gw2-alt-gui-audit.md`.
+and `~/workspace/gw2-alt-gui-audit.md`. READMEs, LICENSE, images, and
+upstream attribution are preserved as-is, except a short "fixed copy"
+note added to `gw2-alt-gui/README.md`. No behaviour change for valid
+account names on a working X11 setup other than the safety checks;
+the GUI layout, Lutris import, and Configure/Run/Update flows are
+unchanged (at this commit).
 
-## gw2-alt-gui/gw2-alt-gui.py
+### Safety fixes vs upstream (`gw2-alt-gui.py`)
 
-### 1. Account-name validation (plan GUI-1, audit §1)
-- New `validate_account_name()` / `is_valid_account_name()`:
-  `^[A-Za-z0-9_-]+$`, reject leading `-`, empty, `..`, `/`, whitespace.
-- Enforced at every entry point: Add Account prompt (both Qt and Tk),
-  `create_account_marker`, `rename_account`, `delete_account`,
-  `setup_account`, `cleanup_account`, `close_account`, `kill_account`,
+- Account-name validation: new `validate_account_name()` /
+  `is_valid_account_name()`, `^[A-Za-z0-9_-]+$`, reject leading `-`,
+  empty, `..`, `/`, whitespace. Enforced at every entry point (Add
+  Account prompt in both Qt and Tk, `create_account_marker`,
+  `rename_account`, `delete_account`, `setup_account`,
+  `cleanup_account`, `close_account`, `kill_account`,
   `run_exclusive`, `supervisor_main`, `activate_window`,
-  `launch_batch_worker`.
-- `list_accounts()` skips on-disk `*.dat` stems that fail validation, so a
-  planted bad name can never flow into path/xdotool operations.
-- All `xdotool search --name "Guild Wars 2 - {name}"` calls now use
-  `re.escape(name)`; the supervisor's window search already used `--pid`
-  ancestry and keeps doing so.
-
-### 2. Exclusive-mode lockfile (plan GUI-2, audit §2)
-- New `ExclusiveLock` (`using_base_install.lock`, same name as upstream):
-  created with `O_EXCL`, records the holder pid, reclaims a lock whose pid
-  is dead, refuses a second concurrent Configure/Update, released only by
-  its holder.
-- `run_exclusive()` acquires the lock and refuses while the account is
-  running in an overlay (pid file present or mountpoint live).
-
-### 3. Supervisor guaranteed cleanup (plan GUI-3, audit §3)
-- `supervisor_main` rewritten: SIGTERM/SIGINT handlers raising
-  `_SupervisorShutdown`, `try/finally`, and an `atexit` backstop (guarded
-  so cleanup runs exactly once).
-- Cleanup order: terminate the game process if alive → `wineserver -k` →
-  `cleanup_account()` (unmount, verified) → remove pid file.
-- New `safe_unmount()`: normal `fusermount -u`, lazy `-uz` fallback,
-  returns True only once the path is no longer a mountpoint.
-- `cleanup_account()` now runs `wineserver -k` first, raises instead of
-  silently deleting when the unmount fails, and deletes upper/work dirs
-  only after a verified unmount (orphaned upper/work dirs without a
-  mountpoint are still removed).
-- A setup failure after a successful mount unmounts before `.err` is
-  written (cleanup runs before the `.err` write in the exception path).
-
-### 4. Safe `.bak` handling in `run_exclusive` (plan GUI-4, audit §4)
-- `run_exclusive()` split into a locking wrapper + `_run_exclusive_locked()`.
-- Stranded `Local.dat.bak` / `GFXSettings.*.bak` are moved to a
-  timestamped backup via `backup_existing()` — never overwritten.
-- Whole swap+run wrapped in `try/finally` (`_restore_exclusive_files`)
-  so any failure restores the real files.
-- Restore moves the real files back (`shutil.move`), never copies, so no
-  stale `.bak` accumulates. Retry-once on nonzero game exit (upstream
-  behaviour) added here too.
-
-### 5. Startup checks (plan GUI-5, audit §5–6)
-- `check_reqs()` is now actually called: at GUI startup (both Qt and Tk
-  windows) and at supervisor startup. It also checks the wine binary and
-  gives install hints in its error messages.
-- Wayland: GUI warns at startup on a Wayland session; the supervisor warns
-  if xdotool never sees a game window during the run, with the decisive
-  pre-flight command. (Session type alone is not treated as decisive.)
-
-### 6. Restored upstream features (plan GUI-6, audit §7)
-- Per-account RAM caps: `load_config()` now reads `GW2_MEMORY_MAX` /
-  `GW2_MEMORY_HIGH` / `GW2_MEMORY_SWAP` from `config.sh`;
+  `launch_batch_worker`). `list_accounts()` skips on-disk `*.dat`
+  stems that fail validation, so a planted bad name can never flow
+  into path/xdotool operations. All `xdotool search --name "Guild
+  Wars 2 - {name}"` calls use `re.escape(name)`; the supervisor's
+  window search already used `--pid` ancestry and keeps doing so.
+- Exclusive-mode lockfile: new `ExclusiveLock`
+  (`using_base_install.lock`, same name as upstream), created with
+  `O_EXCL`, records the holder pid, reclaims a lock whose pid is
+  dead, refuses a second concurrent Configure/Update, released only
+  by its holder. `run_exclusive()` acquires the lock and refuses
+  while the account is running in an overlay (pid file present or
+  mountpoint live).
+- Supervisor guaranteed cleanup: `supervisor_main` rewritten with
+  SIGTERM/SIGINT handlers raising `_SupervisorShutdown`,
+  `try/finally`, and an `atexit` backstop (guarded so cleanup runs
+  exactly once). Cleanup order: terminate the game process if alive
+  → `wineserver -k` → `cleanup_account()` (unmount, verified) →
+  remove pid file. New `safe_unmount()`: normal `fusermount -u`,
+  lazy `-uz` fallback, returns True only once the path is no longer
+  a mountpoint. `cleanup_account()` now runs `wineserver -k` first,
+  raises instead of silently deleting when the unmount fails, and
+  deletes upper/work dirs only after a verified unmount (orphaned
+  upper/work dirs without a mountpoint are still removed). A setup
+  failure after a successful mount unmounts before `.err` is
+  written.
+- Safe `.bak` handling in `run_exclusive`: split into a locking
+  wrapper + `_run_exclusive_locked()`; stranded `Local.dat.bak` /
+  `GFXSettings.*.bak` are moved to a timestamped backup via
+  `backup_existing()` — never overwritten. Whole swap+run wrapped in
+  `try/finally` (`_restore_exclusive_files`) so any failure restores
+  the real files; restore moves them back (`shutil.move`), never
+  copies, so no stale `.bak` accumulates. Retry-once on nonzero game
+  exit (upstream behaviour) added here too.
+- Startup checks: `check_reqs()` is now actually called — at GUI
+  startup (both Qt and Tk windows) and at supervisor startup. It
+  also checks the wine binary and gives install hints in its error
+  messages. Wayland: GUI warns at startup on a Wayland session; the
+  supervisor warns if xdotool never sees a game window during the
+  run, with the decisive pre-flight command. (Session type alone is
+  not treated as decisive.)
+- Restored upstream features: per-account RAM caps —
+  `load_config()` now reads `GW2_MEMORY_MAX` / `GW2_MEMORY_HIGH` /
+  `GW2_MEMORY_SWAP` from `config.sh`;
   `build_memory_limit_cmd()` builds the `systemd-run --user --scope`
-  prefix (with a clear warning when the cgroup memory controller is not
-  delegated); the supervisor launches wine under it.
-- `_addons` overlay support in `setup_account()`: `data_dir/_addons` is
-  copied into the overlay's `.../Guild Wars 2/addons/`.
-- Retry-once on nonzero game exit in both `run_exclusive()` and the
-  supervisor launch loop.
-- Launcher-vs-game window distinction: new `_is_game_window()` checks
-  `WM_NORMAL_HINTS` via `xprop` (fixed-size min==max = launcher/patcher,
-  skipped) in the supervisor's window hunt.
+  prefix (with a clear warning when the cgroup memory controller is
+  not delegated); the supervisor launches wine under it. `_addons`
+  overlay support in `setup_account()`: `data_dir/_addons` is copied
+  into the overlay's `.../Guild Wars 2/addons/`. Retry-once on
+  nonzero game exit in both `run_exclusive()` and the supervisor
+  launch loop. Launcher-vs-game window distinction: new
+  `_is_game_window()` checks `WM_NORMAL_HINTS` via `xprop`
+  (fixed-size min==max = launcher/patcher, skipped) in the
+  supervisor's window hunt.
+- Smaller items: `USER` env — new `current_username()` (getpass →
+  `$USER`/`$LOGNAME` → home-dir name), all `os.environ['USER']` uses
+  replaced. `save_settings()` is atomic (write temp + `os.replace`).
+  `kill_account()` runs `wineserver -k` for the overlay after
+  SIGTERM. `launch_batch_worker()` preserves the `--tk` flag when
+  re-execing the supervisor. Clear error when the template GFX file
+  is missing (instead of a bare `FileNotFoundError` from
+  `shutil.copy`). Stale mountpoint dir treated as not-mounted:
+  `setup_account()` moves a non-mounted runtime dir aside
+  (timestamped) instead of copying files into a plain directory;
+  `poll_status()` (both UIs) reports "Mounted (Idle)" only when the
+  path is actually a mountpoint. Supervisor always writes the pid
+  file once the game process exists (wine pid immediately, replaced
+  by the real game pid when found), even if the window never
+  appears.
 
-### 7. Smaller items (plan GUI-7, audit §8)
-- `USER` env: new `current_username()` (getpass → `$USER`/`$LOGNAME` →
-  home-dir name); all `os.environ['USER']` uses replaced.
-- `save_settings()` is atomic (write temp + `os.replace`).
-- `kill_account()` runs `wineserver -k` for the overlay after SIGTERM.
-- `launch_batch_worker()` preserves the `--tk` flag when re-execing the
-  supervisor.
-- Clear error when the template GFX file is missing (instead of a bare
-  `FileNotFoundError` from `shutil.copy`).
-- Stale mountpoint dir treated as not-mounted: `setup_account()` moves a
-  non-mounted runtime dir aside (timestamped) instead of copying files
-  into a plain directory; `poll_status()` (both UIs) reports
-  "Mounted (Idle)" only when the path is actually a mountpoint.
-- Supervisor always writes the pid file once the game process exists
-  (wine pid immediately, replaced by the real game pid when found), even
-  if the window never appears.
+### Safety fixes vs upstream (`gw2-alt.sh`)
 
-## gw2-linux-multibox-launcher/gw2-alt.sh
+- Validate and quote `$1`: new `validate_name()`, same character
+  class as the GUI plus the pre-existing "may not start with `_`"
+  rule. Called in the main dispatch loop (replacing the old `_`-only
+  check) and at the top of `setup()`, `runexclusive()`, `run()`, and
+  `remove()` (defense in depth — `remove()` is also called from
+  `run()`'s timeout path). All `$1` uses were already quoted; none
+  are now unvalidated.
+- Drive mismatch refuses: the `rm -r "$GW2_ALT_RUNTIME_DIR"` on drive
+  mismatch is gone; the script now refuses with instructions and
+  exits 1, leaving the runtime dir intact.
+- Trap in `run()`: new `_run_interrupted()` — `wineserver -k`, drop
+  the pid file, `remove()` the overlay. Installed as an INT/TERM trap
+  at the top of `run()`, cleared on normal exit — matching
+  `runexclusive`'s existing trap.
+- `.bak` timestamped-backup rule: `runexclusive()` moves a
+  pre-existing `Local.dat.bak` to a timestamped backup before staging,
+  and restores with `mv` instead of `cp` so no stale `.bak`
+  accumulates.
+- `setname` timeout: `setname()` now gives up after 120 s
+  (overridable via `GW2_ALT_SETNAME_TIMEOUT`, for tests) with a
+  warning that names the Wayland-driver possibility, instead of
+  looping forever.
+- `list()` handles names with spaces: rewritten without `xargs` —
+  globs `*.dat` (nullglob + nocaseglob), one name per line through
+  `sort | paste`.
+- Also: `GW2_WINE_USER` falls back to `id -un` when `$USER` is
+  unset. Exclusive lockfile: a lock whose pid is dead is now
+  reclaimed as stale instead of blocking forever (same rule as the
+  GUI lock).
 
-### 1. Validate and quote `$1` (plan upstream-1, audit §1)
-- New `validate_name()`: same character class as the GUI, plus the
-  pre-existing "may not start with `_`" rule.
-- Called in the main dispatch loop (replacing the old `_`-only check) and
-  at the top of `setup()`, `runexclusive()`, `run()`, and `remove()`
-  (defense in depth — `remove()` is also called from `run()`'s timeout
-  path). All `$1` uses were already quoted; none are now unvalidated.
+### Queued launching, event log, config flags
 
-### 2. Drive mismatch refuses (plan upstream-2, audit §2)
-- The `rm -r "$GW2_ALT_RUNTIME_DIR"` on drive mismatch is gone; the
-  script now refuses with instructions and exits 1, leaving the runtime
-  dir intact.
-
-### 3. Trap in `run()` (plan upstream-3, audit §3)
-- New `_run_interrupted()`: `wineserver -k`, drop the pid file, `remove()`
-  the overlay. Installed as an INT/TERM trap at the top of `run()`,
-  cleared on normal exit — matching `runexclusive`'s existing trap.
-
-### 4. `.bak` timestamped-backup rule (plan upstream-4, audit §4)
-- `runexclusive()` moves a pre-existing `Local.dat.bak` to a timestamped
-  backup before staging, and restores with `mv` instead of `cp` so no
-  stale `.bak` accumulates.
-
-### 5. `setname` timeout (plan upstream-5, audit §5)
-- `setname()` now gives up after 120 s (overridable via
-  `GW2_ALT_SETNAME_TIMEOUT`, for tests) with a warning that names the
-  Wayland-driver possibility, instead of looping forever.
-
-### 6. `list()` handles names with spaces (plan upstream-6, audit §6)
-- Rewritten without `xargs`: globs `*.dat` (nullglob + nocaseglob),
-  one name per line through `sort | paste`.
-
-### Also
-- `GW2_WINE_USER` falls back to `id -un` when `$USER` is unset.
-- Exclusive lockfile: a lock whose pid is dead is now reclaimed as stale
-  instead of blocking forever (same rule as the GUI lock).
-
-## Not changed
-- READMEs, LICENSE, images, and upstream attribution are preserved as-is,
-  except a short "fixed copy" note added to `gw2-alt-gui/README.md`.
-- No behaviour change for valid account names on a working X11 setup other
-  than the safety checks above; the GUI layout, Lutris import, and
-  Configure/Run/Update flows are unchanged.
-
-## Fork v2 — queued launching, event log, config flags
-
-Built on the fixed copy above, pushed to vloeibaarglas/gw2-alt-gui.
-
-- `GW2_MAX_CLIENTS` (config.sh, default 4): max game clients running at
-  once. Read as an int in `load_config`, clamped to >= 1, default 4 when
-  missing or invalid. Written into the default config and the Lutris
-  import output.
+- `GW2_MAX_CLIENTS` (config.sh, default 4): max game clients running
+  at once. Read as an int in `load_config`, clamped to >= 1, default
+  4 when missing or invalid. Written into the default config and the
+  Lutris import output.
 - Queued multi-launch: Run appends the selected accounts to a shared
   queue served by a single worker thread; the worker starts the next
   supervisor only when fewer than `GW2_MAX_CLIENTS` supervisors are
   alive, keeping the launch delay between starts. A slot frees when a
-  supervisor process exits (closed, crashed, or setup-failed). Run while
-  a queue is draining appends to it; already-queued/running accounts are
-  skipped. New "Stop Queue" button clears pending launches (running
-  games are left alone). Queued accounts show "Queued" in the list.
-  Queue applies to Run only; Configure stays exclusive, Update unchanged.
-- `GW2_DISABLE_WAYLAND_WARNING` (config.sh, default "0"): set to "1" to
-  hide the Wayland/xdotool warning at startup (both Qt and Tk).
-- Event logger (replaces the transient-popup idea): a "Log" button in the
-  toolbar opens a non-modal, scrollable, live-updating log window with
-  timestamped events — launches, supervisor exits, close/kill/cleanup,
-  configure, update, add/rename/delete, grid layout, queue events.
-  In-memory session log.
-- Help removed: Help button, both `show_help` methods, and `HELP_TEXT`.
+  supervisor process exits (closed, crashed, or setup-failed). Run
+  while a queue is draining appends to it; already-queued/running
+  accounts are skipped. New "Stop Queue" button clears pending
+  launches (running games are left alone). Queued accounts show
+  "Queued" in the list. Queue applies to Run only; Configure stays
+  exclusive, Update unchanged.
+- `GW2_DISABLE_WAYLAND_WARNING` (config.sh, default "0"): set to "1"
+  to hide the Wayland/xdotool warning at startup (both Qt and Tk).
+- Event logger (replaces the transient-popup idea): a "Log" button in
+  the toolbar opens a non-modal, scrollable, live-updating log window
+  with timestamped events — launches, supervisor exits, close/kill/
+  cleanup, configure, update, add/rename/delete, grid layout, queue
+  events. In-memory session log.
+- Help removed: Help button, both `show_help` methods, and
+  `HELP_TEXT`.
 - Delete confirmation: already present in both GUIs (Qt `QMessageBox`
   question, Tk `askyesno`) — verified, no change needed.
 
-## Fork v3 — placement, last-launched, UI redesign, config-first
-
-Everything after v2, 2026-11-29–30. The auto-login typer and all
-keyring/credential functionality were built, then removed at the
-maintainer's direction — the launcher stores no passwords and types no
-credentials; first login is manual through Configure.
+### Placement, last-launched, UI redesign, config-first
 
 - Per-account window placement: Capture Placement saves the running
   game window's position/size; it is restored on the next launch.
@@ -242,4 +836,15 @@ credentials; first login is manual through Configure.
   only (initializes from config, never writes `config.sh`);
   `settings.json` `launch_delay` persistence removed — config.sh is
   the single source of truth. The field re-syncs after a Settings
-  save.
+  save. (The Delay field itself was removed later, `592e4d9`.)
+- The auto-login typer and all keyring/credential functionality were
+  built, then removed at the maintainer's direction — the launcher
+  stores no passwords and types no credentials; first login is manual
+  through Configure.
+
+## Upstream base
+
+- nunya83/gw2-alt-gui @ `d286f79` ("Updated Readme", 2026-03-20) and
+  Iiridayn/gw2-linux-multibox-launcher — the code this fork started
+  from. Upstream history (`d286f79`, `d6a6131`, `86625af`) is in the
+  log below the fork commits.
