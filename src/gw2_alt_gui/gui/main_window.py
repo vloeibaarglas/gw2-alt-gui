@@ -1,23 +1,40 @@
-"""Qt main window: account list, Launch / Maintenance panels,
-menu bar, status bar, log window, and the per-action handlers."""
+"""Qt main window: account list, action sidebar, menu bar, log window,
+and the per-action handlers.
+
+Layout (see theme.py for colours and the stylesheet):
+
+    ┌ menu bar ───────────────────────────────────────────────┐
+    │ Accounts                       [ filter ]  [Add account] │ ┌ Launch ─────┐
+    │ 21 accounts · 2 running        ┌─────────────────────┐   │ │ Launch  n   │
+    │                                │ Account  Status  …  │   │ │ Stop queue  │
+    │                                │ rows (38 px each)   │   │ │ Configure   │
+    │                                └─────────────────────┘   │ │ Windows …   │
+    │ hint / selection info          Select all  Running  Clear│ │ Maintenance │
+    └──────────────────────────────────────────────────────────┘ └─────────────┘
+"""
 import os
 import threading
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QStyle,
     QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
@@ -26,7 +43,6 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import load_config, load_settings, save_settings
-from ..constants import BUTTON_HEIGHT
 from ..events import clear_event_log, get_event_log_text, log_event
 from ..launcher import GW2Launcher
 from ..placement import (
@@ -39,7 +55,6 @@ from ..queue import (
     account_status,
     enqueue_launches,
     mark_configuring,
-    status_summary,
     stop_launch_queue,
     unmark_configuring,
     update_batch_worker,
@@ -53,521 +68,688 @@ from ..windows import (
     perform_grid_layout,
 )
 from .dialog import SettingsDialog
+from .theme import STATE_RUNNING, Theme, state_key
 
 
-# Layout scaling (see CHANGES.md, "Layout scaling fixes"):
-# - ACTIONS_PANEL_MAX_WIDTH caps the right-side button panel so it
-#   never stretches with the window. Derived from the widest button
-#   label "Configure (first login)": ~139 px in DejaVu Sans 10pt (a
-#   wide metric; Noto Sans measures narrower) + 5 px button padding
-#   each side + ~4 px button frame + ~11 px group-box margin each
-#   side + 10 px panel margin ≈ 185 px, rounded up to 240 px for
-#   larger fonts / HiDPI rounding.
-# - TREE_COLUMN_BUFFER_PX is the breathing room ResizeToContents
-#   columns get beyond their longest text. It is applied through the
-#   item delegate's size hint, so it survives the 2-second status
-#   refresh and every content change with no widths re-applied by
-#   hand anywhere.
-ACTIONS_PANEL_MAX_WIDTH = 240
-TREE_COLUMN_BUFFER_PX = 16
+# Layout constants. Nothing here is a hard-coded column width: the
+# Status / Last Launched columns are sized from the font (see
+# _fit_columns) and the Account column takes all remaining width, so
+# the table always fills its panel.
+SIDEBAR_MIN_WIDTH = 232
+SIDEBAR_MAX_WIDTH = 300
+ROW_HEIGHT = 38
+CELL_PAD = 14           # left/right padding inside a table cell
+STATE_ROLE = Qt.UserRole + 1
 
 
-class _PaddedItemDelegate(QStyledItemDelegate):
-    """Item delegate that widens every cell's size hint by
-    TREE_COLUMN_BUFFER_PX, so ResizeToContents columns size to their
-    content *plus* breathing room instead of hugging the text. The
-    buffer lives in the size hint itself (which is what
-    ResizeToContents measures), so it holds through refreshes; the
-    header gets its own 8 px-per-side padding via stylesheet (see
-    __init__), which feeds the header's section size hint the same
-    way."""
+class _AccountDelegate(QStyledItemDelegate):
+    """Paints every cell itself so padding, the status dot and the muted
+    Last Launched text are consistent and survive the 2-second status
+    refresh. Row background (hover / selection) still comes from the
+    stylesheet via the style's own CE_ItemViewItem."""
+
+    def __init__(self, parent, theme):
+        super().__init__(parent)
+        self.theme = theme
 
     def sizeHint(self, option, index):
         size = super().sizeHint(option, index)
-        return QSize(size.width() + TREE_COLUMN_BUFFER_PX, size.height())
+        return QSize(size.width(), max(size.height(), ROW_HEIGHT))
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""
+        opt.icon = QIcon()
+        opt.state &= ~QStyle.State_HasFocus
+        widget = option.widget
+        style = widget.style() if widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+
+        theme = self.theme
+        rect = option.rect.adjusted(CELL_PAD, 0, -CELL_PAD, 0)
+        col = index.column()
+        color = theme.text
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if col == 1:
+            state = index.data(STATE_ROLE) or "stopped"
+            dot = theme.state_color(state)
+            d = 8.0
+            cy = option.rect.center().y() + 0.5
+            if state == STATE_RUNNING:       # soft halo for live accounts
+                halo = QColor(dot)
+                halo.setAlpha(60)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(halo)
+                painter.drawEllipse(QRectF(rect.left() - 3, cy - d / 2 - 3, d + 6, d + 6))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(dot)
+            painter.drawEllipse(QRectF(rect.left(), cy - d / 2, d, d))
+            rect = rect.adjusted(int(d) + 10, 0, 0, 0)
+            color = theme.text if state != "stopped" else theme.muted
+        elif col == 2:
+            color = theme.muted
+        painter.setPen(color)
+        painter.setFont(option.font)
+        elided = option.fontMetrics.elidedText(text, Qt.ElideRight, rect.width())
+        painter.drawText(rect, int(Qt.AlignVCenter | Qt.AlignLeft), elided)
+        painter.restore()
+
+
+def _label(text, role=None, bold=False, size_delta=0):
+    lbl = QLabel(text)
+    if role:
+        lbl.setObjectName(role)
+    if bold or size_delta:
+        f = lbl.font()
+        f.setBold(bold)
+        if size_delta:
+            f.setPointSizeF(f.pointSizeF() + size_delta)
+        lbl.setFont(f)
+    return lbl
+
+
+def _section_label(text):
+    lbl = _label(text.upper(), "section")
+    f = lbl.font()
+    f.setPointSizeF(max(f.pointSizeF() - 1.5, 7))
+    f.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
+    lbl.setFont(f)
+    return lbl
+
+
+def _button(text, tooltip=None, role=None, slot=None):
+    btn = QPushButton(text)
+    if role:
+        btn.setProperty("role", role)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    if slot:
+        btn.clicked.connect(slot)
+    btn.setCursor(Qt.PointingHandCursor)
+    return btn
 
 
 class GW2Window(QMainWindow):
-        def __init__(self, config):
-            super().__init__()
-            self.setWindowTitle("GW2 Multibox Launcher")
-            self.resize(1080, 560)
-            self.setMinimumSize(980, 430)
-            self.config = config
-            self.launcher = GW2Launcher(config)
-            self.settings = load_settings()
-            self.log_window = None
-            self.log_text = None
-            self.settings_dialog = None
+    def __init__(self, config):
+        super().__init__()
+        self.setWindowTitle("GW2 Multibox Launcher")
+        self.resize(1000, 640)
+        self.setMinimumSize(780, 560)
+        self.config = config
+        self.launcher = GW2Launcher(config)
+        self.settings = load_settings()
+        self.log_window = None
+        self.log_text = None
+        self.settings_dialog = None
 
-            # Main Layout
-            central_widget = QWidget()
-            self.setCentralWidget(central_widget)
-            main_layout = QVBoxLayout(central_widget)
+        self.theme = Theme()
+        self.setStyleSheet(self.theme.stylesheet())
 
-            # --- Menu bar: the top buttons as dropdowns, grouped by
-            #     function (Account | Placement | Config | View). Each
-            #     menu item calls the same handler its toolbar button
-            #     called — no behavior change, just re-homing. The
-            #     Launch/Maintenance panels and the bottom status bar
-            #     are untouched. No keyboard shortcuts.
-            menubar = self.menuBar()
-            menu_account = menubar.addMenu("Account")
-            menu_account.addAction("Add Account",
-                                   lambda: self.add_account())
-            menu_account.addAction("Rename",
-                                   lambda: self.rename_account())
-            menu_account.addAction("Delete",
-                                   lambda: self.delete_account())
-            menu_place = menubar.addMenu("Placement")
-            menu_place.addAction("Capture Placement",
-                                 lambda: self.capture_placement())
-            menu_place.addAction("Clear Placement",
-                                 lambda: self.clear_placement())
-            menu_config = menubar.addMenu("Config")
-            menu_config.addAction("Settings",
-                                  lambda: self.show_settings_dialog())
-            menu_config.addAction("Edit Config",
-                                  lambda: self.edit_config())
-            menu_view = menubar.addMenu("View")
-            menu_view.addAction("Refresh",
-                                lambda: self.refresh_list())
-            menu_view.addAction("Log",
-                                lambda: self.show_log_window())
+        self._build_menu()
 
-            # --- Splitter (List vs Actions) ---
-            # The divider is draggable: a 6 px handle (Qt's 1 px
-            # default is near-impossible to grab), stretch factors
-            # that send all extra window width to the tree, and no
-            # collapsing — so neither panel can be dragged away to
-            # nothing. The actions panel is capped (see
-            # ACTIONS_PANEL_MAX_WIDTH) so it never grows with the
-            # window; its floor is its content-derived minimum
-            # (widest button + group-box chrome, ~190 px), which is
-            # what the divider stops at on that side.
-            splitter = QSplitter(Qt.Horizontal)
-            splitter.setHandleWidth(6)
-            splitter.setOpaqueResize(True)
-            splitter.setChildrenCollapsible(False)
-            splitter.setStretchFactor(0, 1)
-            splitter.setStretchFactor(1, 0)
-            main_layout.addWidget(splitter)
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(20, 8, 20, 20)
 
-            # Account List (with a hint: double-click brings a window forward)
-            list_widget = QWidget()
-            list_layout = QVBoxLayout(list_widget)
-            list_layout.setContentsMargins(0, 0, 0, 0)
-            self.tree = QTreeWidget()
-            self.tree.setHeaderLabels(["Account Name", "Status", "Last Launched"])
-            self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
-            self.tree.setRootIsDecorated(False)
-            self.tree.setAlternatingRowColors(True)
-            # All three columns size to content (+ the delegate's
-            # buffer below) — none stretches, so leftover width sits
-            # empty at the tree's right edge instead of inside the
-            # Last Launched column.
-            self.tree.setItemDelegate(_PaddedItemDelegate(self.tree))
-            self.tree.header().setStyleSheet(
-                "QHeaderView::section { padding-left: 8px; padding-right: 8px; }")
-            self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-            self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-            self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-            self.tree.itemDoubleClicked.connect(self.on_double_click)
-            list_layout.addWidget(self.tree)
-            hint = QLabel("Double-click an account to bring its game window forward.")
-            hint.setEnabled(False)
-            list_layout.addWidget(hint)
-            splitter.addWidget(list_widget)
+        # The divider stays draggable (an invisible 12 px gutter that
+        # doubles as the gap between the panels); neither side can be
+        # collapsed away, and extra window width goes to the list.
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(12)
+        splitter.setOpaqueResize(True)
+        splitter.setChildrenCollapsible(False)
+        root.addWidget(splitter)
 
-            # Action Panel — capped width (ACTIONS_PANEL_MAX_WIDTH):
-            # the buttons stay full panel width *within* the capped
-            # panel, so they never stretch with the window.
-            actions_widget = QWidget()
-            actions_widget.setMaximumWidth(ACTIONS_PANEL_MAX_WIDTH)
-            actions_layout = QVBoxLayout(actions_widget)
-            actions_layout.setContentsMargins(10, 0, 0, 0)
-            splitter.addWidget(actions_widget)
+        splitter.addWidget(self._build_list_panel())
+        splitter.addWidget(self._build_sidebar())
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([740, 252])
 
-            # Launch group — every panel button is full panel width at
-            # BUTTON_HEIGHT, so no group looks larger than another.
-            grp_actions = QGroupBox("Launch")
-            actions_grp_layout = QVBoxLayout(grp_actions)
+        try:
+            self.launcher.setup_dirs()
+        except Exception as e:
+            QMessageBox.critical(self, "Setup Error", str(e))
 
-            self.btn_run = QPushButton("Run (Launch)")
-            self.btn_run.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_run.setStyleSheet("background-color: #0c9142; font-weight: bold; padding: 5px;")
-            self.btn_run.setToolTip("Launch the selected accounts (queued, up to the max-clients limit).")
-            self.btn_run.clicked.connect(lambda: self.do_action("run"))
-            actions_grp_layout.addWidget(self.btn_run)
+        try:
+            self.launcher.check_reqs()
+        except Exception as e:
+            QMessageBox.critical(self, "Missing Requirements", str(e))
 
-            self.btn_stop_queue = QPushButton("Stop Queue")
-            self.btn_stop_queue.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_stop_queue.setToolTip("Cancel pending queued launches. Running games are left alone.")
-            self.btn_stop_queue.clicked.connect(self.stop_queue)
-            actions_grp_layout.addWidget(self.btn_stop_queue)
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not self.launcher.disable_wayland_warning:
+            QMessageBox.warning(self, "Wayland Session",
+                "You are running a Wayland session. This launcher's window handling "
+                "uses xdotool (X11). If Wine uses its Wayland driver, xdotool cannot "
+                "see the game window and rename/grid layout will silently do nothing. "
+                "Decisive check after launching once: run "
+                "`xdotool search --onlyvisible --name \"^Guild Wars 2$\"` — a window id "
+                "back means it works; empty means use an X11 session at login or force "
+                "Wine onto its X11 driver.")
 
-            # Grid Layout reads its screen/aspect-ratio from config.sh
-            # (GW2_GRID_SCREEN / GW2_GRID_AR) — no controls here anymore.
-            self.btn_grid = QPushButton("Grid Layout")
-            self.btn_grid.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_grid.setToolTip("Tile the selected running accounts' windows in a grid on the configured screen.")
-            self.btn_grid.clicked.connect(self.arrange_grid)
-            actions_grp_layout.addWidget(self.btn_grid)
+        self.refresh_list()
+        self.tree.setFocus()
 
-            self.btn_configure = QPushButton("Configure (first login)")
-            self.btn_configure.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_configure.setToolTip("Run one account on the base prefix to log in and save its Local.dat. Log in by hand in the game window, then close the game.")
-            self.btn_configure.clicked.connect(lambda: self.do_action("config"))
-            actions_grp_layout.addWidget(self.btn_configure)
-            actions_layout.addWidget(grp_actions)
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.poll_status)
+        self.timer.start(2000)
 
-            # Maintenance group
-            grp_maint = QGroupBox("Maintenance")
-            maint_layout = QVBoxLayout(grp_maint)
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+    def _build_menu(self):
+        # Same menus and handlers as before: Account | Placement |
+        # Config | View. No keyboard shortcuts.
+        menubar = self.menuBar()
+        menu_account = menubar.addMenu("Account")
+        menu_account.addAction("Add Account", lambda: self.add_account())
+        menu_account.addAction("Rename", lambda: self.rename_account())
+        menu_account.addAction("Delete", lambda: self.delete_account())
+        menu_place = menubar.addMenu("Placement")
+        menu_place.addAction("Capture Placement", lambda: self.capture_placement())
+        menu_place.addAction("Clear Placement", lambda: self.clear_placement())
+        menu_config = menubar.addMenu("Config")
+        menu_config.addAction("Settings", lambda: self.show_settings_dialog())
+        menu_config.addAction("Edit Config", lambda: self.edit_config())
+        menu_view = menubar.addMenu("View")
+        menu_view.addAction("Refresh", lambda: self.refresh_list())
+        menu_view.addAction("Log", lambda: self.show_log_window())
 
-            self.btn_update = QPushButton("Update game files")
-            self.btn_update.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_update.setToolTip("Run the updater (-image) for the selected accounts.")
-            self.btn_update.clicked.connect(lambda: self.do_action("update"))
-            maint_layout.addWidget(self.btn_update)
+    def _build_list_panel(self):
+        panel = QWidget()
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(12)
 
-            line = QFrame()
-            line.setFrameShape(QFrame.HLine)
-            line.setFrameShadow(QFrame.Sunken)
-            maint_layout.addWidget(line)
+        # Header: title + live summary on the left, filter + add on the right.
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(_label("Accounts", bold=True, size_delta=4))
+        self.summary_label = _label("", "muted")
+        self.summary_label.setTextFormat(Qt.RichText)
+        titles.addWidget(self.summary_label)
+        head.addLayout(titles, 1)
 
-            self.btn_close = QPushButton("Close window")
-            self.btn_close.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_close.setToolTip("Ask the selected accounts' game windows to close.")
-            self.btn_close.clicked.connect(lambda: self.do_action("close"))
-            maint_layout.addWidget(self.btn_close)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter accounts…")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setMinimumHeight(34)
+        self.filter_edit.setFixedWidth(210)
+        self.filter_edit.textChanged.connect(self.apply_filter)
+        head.addWidget(self.filter_edit, 0, Qt.AlignBottom)
+        self.btn_add = _button("Add account", "Create a new account entry.",
+                               slot=lambda: self.add_account())
+        head.addWidget(self.btn_add, 0, Qt.AlignBottom)
+        col.addLayout(head)
 
-            self.btn_kill = QPushButton("Force quit")
-            self.btn_kill.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_kill.setToolTip("Terminate the selected accounts' game clients immediately.")
-            self.btn_kill.clicked.connect(lambda: self.do_action("kill"))
-            maint_layout.addWidget(self.btn_kill)
+        # The list. Account stretches; the other two are sized from the
+        # font so "Running (Configure)" and "59 minutes ago" always fit.
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Account", "Status", "Last launched"])
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setIndentation(0)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAllColumnsShowFocus(True)
+        self.tree.setMouseTracking(True)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tree.setItemDelegate(_AccountDelegate(self.tree, self.theme))
+        header = self.tree.header()
+        header.setSectionsMovable(False)
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        self._fit_columns()
+        self.tree.itemDoubleClicked.connect(self.on_double_click)
+        self.tree.itemSelectionChanged.connect(self.update_selection_ui)
+        col.addWidget(self.tree, 1)
 
-            self.btn_clean = QPushButton("Unmount overlays")
-            self.btn_clean.setFixedHeight(BUTTON_HEIGHT)
-            self.btn_clean.setToolTip("Kill the overlay wineserver and unmount the selected accounts.")
-            self.btn_clean.clicked.connect(lambda: self.do_action("clean"))
-            maint_layout.addWidget(self.btn_clean)
-            actions_layout.addWidget(grp_maint)
+        # Footer: hint / selection info on the left, quick-select on the right.
+        foot = QHBoxLayout()
+        foot.setSpacing(2)
+        self.footer_label = _label("", "hint")
+        self.footer_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        foot.addWidget(self.footer_label, 1)
+        foot.addWidget(_button("Select all", "Select every visible account.",
+                               "link", self.select_all))
+        foot.addWidget(_button("Running", "Select every visible running account.",
+                               "link", self.select_running))
+        foot.addWidget(_button("Clear", "Clear the selection.",
+                               "link", self.tree_clear_selection))
+        col.addLayout(foot)
+        return panel
 
-            actions_layout.addStretch()
-            splitter.setSizes([800, ACTIONS_PANEL_MAX_WIDTH])
+    def _build_sidebar(self):
+        card = QFrame()
+        card.setObjectName("card")
+        card.setMinimumWidth(SIDEBAR_MIN_WIDTH)
+        card.setMaximumWidth(SIDEBAR_MAX_WIDTH)
+        col = QVBoxLayout(card)
+        col.setContentsMargins(16, 16, 16, 16)
+        col.setSpacing(8)
 
-            try:
-                self.launcher.setup_dirs()
-            except Exception as e:
-                QMessageBox.critical(self, "Setup Error", str(e))
+        col.addWidget(_section_label("Launch"))
+        self.btn_run = _button(
+            "Launch selected",
+            "Launch the selected accounts (queued, up to the max-clients limit).",
+            "primary", lambda: self.do_action("run"))
+        col.addWidget(self.btn_run)
+        self.btn_stop_queue = _button(
+            "Stop queue",
+            "Cancel pending queued launches. Running games are left alone.",
+            slot=self.stop_queue)
+        col.addWidget(self.btn_stop_queue)
+        self.btn_configure = _button(
+            "Configure (first login)",
+            "Run one account on the base prefix to log in and save its Local.dat. "
+            "Log in by hand in the game window, then close the game.",
+            slot=lambda: self.do_action("config"))
+        col.addWidget(self.btn_configure)
 
-            try:
-                self.launcher.check_reqs()
-            except Exception as e:
-                QMessageBox.critical(self, "Missing Requirements", str(e))
+        col.addSpacing(10)
+        col.addWidget(_section_label("Windows"))
+        # Grid Layout reads its screen / aspect ratio from config.sh
+        # (GW2_GRID_SCREEN / GW2_GRID_AR) — no controls here.
+        self.btn_grid = _button(
+            "Grid layout",
+            "Tile the selected running accounts' windows in a grid on the configured screen.",
+            slot=self.arrange_grid)
+        col.addWidget(self.btn_grid)
+        self.btn_close = _button(
+            "Close window", "Ask the selected accounts' game windows to close.",
+            slot=lambda: self.do_action("close"))
+        col.addWidget(self.btn_close)
+        self.btn_kill = _button(
+            "Force quit", "Terminate the selected accounts' game clients immediately.",
+            "danger", lambda: self.do_action("kill"))
+        col.addWidget(self.btn_kill)
 
-            if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not self.launcher.disable_wayland_warning:
-                QMessageBox.warning(self, "Wayland Session",
-                    "You are running a Wayland session. This launcher's window handling "
-                    "uses xdotool (X11). If Wine uses its Wayland driver, xdotool cannot "
-                    "see the game window and rename/grid layout will silently do nothing. "
-                    "Decisive check after launching once: run "
-                    "`xdotool search --onlyvisible --name \"^Guild Wars 2$\"` — a window id "
-                    "back means it works; empty means use an X11 session at login or force "
-                    "Wine onto its X11 driver.")
+        col.addSpacing(10)
+        col.addWidget(_section_label("Maintenance"))
+        self.btn_update = _button(
+            "Update game files", "Run the updater (-image) for the selected accounts.",
+            slot=lambda: self.do_action("update"))
+        col.addWidget(self.btn_update)
+        self.btn_clean = _button(
+            "Unmount overlays",
+            "Kill the overlay wineserver and unmount the selected accounts.",
+            slot=lambda: self.do_action("clean"))
+        col.addWidget(self.btn_clean)
 
-            self.refresh_list()
+        col.addStretch(1)
+        return card
 
-            self.timer = QTimer()
-            self.timer.timeout.connect(self.poll_status)
-            self.timer.start(2000)
+    def _fit_columns(self):
+        """Size Status / Last launched from the font, so they scale with
+        the user's font and DPI instead of a hard-coded pixel width."""
+        fm = self.tree.fontMetrics()
+        pad = CELL_PAD * 2
+        status_w = fm.horizontalAdvance("Running (Configure)") + 18 + pad + 16
+        launched_w = fm.horizontalAdvance("59 minutes ago") + pad + 8
+        header = self.tree.header()
+        header.resizeSection(1, status_w)
+        header.resizeSection(2, launched_w)
 
-        def reload_config(self):
-            """Re-read config.sh and rebuild the launcher in place, so
-            Settings changes apply to the next launch without a restart.
-            The supervisor processes re-read config.sh themselves, so the
-            file is the source of truth; if the new launcher cannot be
-            built (e.g. the data dir moved to another device), the old
-            one is kept and a warning is printed. Returns True when the
-            in-memory launcher was rebuilt."""
-            config = load_config()
-            if not config:
-                return False
-            self.config = config
-            try:
-                launcher = GW2Launcher(config)
-                launcher.setup_dirs()
-            except Exception as e:
-                print(f"Warning: settings saved, but the new launcher could not "
-                      f"be set up ({e}); next launch still uses the new config.")
-                return False
-            self.launcher = launcher
-            return True
-
-        def show_settings_dialog(self):
-            if self.settings_dialog is not None:
-                if self.settings_dialog.isVisible():
-                    self.settings_dialog.raise_()
-                    self.settings_dialog.activateWindow()
-                else:
-                    self.settings_dialog.show()
-                return
-            dlg = SettingsDialog(self, self)
-            self.settings_dialog = dlg
-            dlg.setModal(True)
-            dlg.show()
-
-        def show_log_window(self):
-            if self.log_window is not None:
-                if self.log_window.isVisible():
-                    self.log_window.raise_()
-                    self.log_window.activateWindow()
-                else:
-                    self.log_window.show()
-                self.refresh_log_window()
-                return
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Event Log")
-            dlg.resize(700, 400)
-            layout = QVBoxLayout(dlg)
-            self.log_text = QTextEdit()
-            self.log_text.setReadOnly(True)
-            self.log_text.setFontFamily("monospace")
-            layout.addWidget(self.log_text)
-            btn_row = QHBoxLayout()
-            btn_clear = QPushButton("Clear")
-            btn_clear.setFixedHeight(BUTTON_HEIGHT)
-            btn_clear.setToolTip("Clear the event log.")
-            btn_clear.clicked.connect(self.clear_log_window)
-            btn_close = QPushButton("Close")
-            btn_close.setFixedHeight(BUTTON_HEIGHT)
-            btn_close.clicked.connect(dlg.close)
-            btn_row.addStretch()
-            btn_row.addWidget(btn_clear)
-            btn_row.addWidget(btn_close)
-            layout.addLayout(btn_row)
-            self.log_window = dlg
+    # ------------------------------------------------------------------
+    # Settings / log windows
+    # ------------------------------------------------------------------
+    def show_log_window(self):
+        if self.log_window is not None:
+            if self.log_window.isVisible():
+                self.log_window.raise_()
+                self.log_window.activateWindow()
+            else:
+                self.log_window.show()
             self.refresh_log_window()
-            dlg.show()
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Event Log")
+        dlg.resize(760, 460)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+        self.log_text = QTextEdit()
+        self.log_text.setObjectName("log")
+        self.log_text.setReadOnly(True)
+        self.log_text.setFontFamily("monospace")
+        layout.addWidget(self.log_text, 1)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_clear = _button("Clear", "Clear the event log.", slot=self.clear_log_window)
+        btn_close = _button("Close", slot=dlg.close)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_clear)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+        self.log_window = dlg
+        self.refresh_log_window()
+        dlg.show()
 
-        def refresh_log_window(self):
-            if self.log_window is not None and self.log_window.isVisible():
-                self.log_text.setPlainText(get_event_log_text())
-                bar = self.log_text.verticalScrollBar()
-                bar.setValue(bar.maximum())
+    def refresh_log_window(self):
+        if self.log_window is not None and self.log_window.isVisible():
+            self.log_text.setPlainText(get_event_log_text())
+            bar = self.log_text.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
-        def clear_log_window(self):
-            clear_event_log()
-            self.refresh_log_window()
+    # ------------------------------------------------------------------
+    # List state
+    # ------------------------------------------------------------------
+    def get_selected_names(self):
+        return [item.text(0) for item in self.tree.selectedItems()]
 
-        def get_selected_names(self):
-            return [item.text(0) for item in self.tree.selectedItems()]
+    def _items(self):
+        return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
 
-        def on_double_click(self, item, column):
-            name = item.text(0)
-            activate_window(name)
+    def select_all(self):
+        for item in self._items():
+            item.setSelected(not item.isHidden())
 
-        def refresh_list(self):
-            accounts = self.launcher.list_accounts()
+    def select_running(self):
+        for item in self._items():
+            item.setSelected(not item.isHidden()
+                             and item.data(1, STATE_ROLE) == STATE_RUNNING)
 
-            current_selection = set(self.get_selected_names())
-            self.tree.clear()
+    def tree_clear_selection(self):
+        self.tree.clearSelection()
 
-            for acc in accounts:
-                item = QTreeWidgetItem([acc, "Unknown",
-                                        format_last_launched(self.launcher.runtime_dir, acc)])
-                self.tree.addTopLevelItem(item)
-                if acc in current_selection:
-                    item.setSelected(True)
+    def apply_filter(self):
+        """Hide non-matching rows. Hidden rows are also deselected, so a
+        bulk action (Force quit, Unmount...) can never hit an account the
+        user cannot see."""
+        query = self.filter_edit.text().strip().lower()
+        for item in self._items():
+            hide = bool(query) and query not in item.text(0).lower()
+            item.setHidden(hide)
+            if hide and item.isSelected():
+                item.setSelected(False)
+        self.update_selection_ui()
 
-            self.poll_status()
+    def update_selection_ui(self):
+        names = self.get_selected_names()
+        n = len(names)
+        self.btn_run.setText(
+            f"Launch {n} account{'s' if n != 1 else ''}" if n else "Launch selected")
+        for btn in (self.btn_run, self.btn_configure, self.btn_grid, self.btn_close,
+                    self.btn_kill, self.btn_update, self.btn_clean):
+            btn.setEnabled(n > 0)
 
-        def poll_status(self):
-            for i in range(self.tree.topLevelItemCount()):
-                item = self.tree.topLevelItem(i)
-                acc = item.text(0)
-                status = account_status(self.launcher, acc)
-                placement = get_window_placement(self.settings, acc)
-                stamp = format_last_launched_absolute(self.launcher.runtime_dir, acc)
-                # Column 1 tooltip keeps the placement line and gains
-                # the absolute launch time as a second line; the Last
-                # Launched cell itself (column 2) shows the relative
-                # time only, so the tooltip is where the exact time
-                # lives now. Hovering column 2 shows it too.
-                tips = []
-                if placement:
-                    tips.append(f"Window: {placement['width']}x{placement['height']}"
-                                f"+{placement['x']}+{placement['y']}")
-                if stamp:
-                    tips.append(f"Last launched: {stamp}")
-                item.setToolTip(1, "\n".join(tips))
-                item.setToolTip(2, f"Last launched: {stamp}" if stamp else "")
+        if n == 0:
+            if self.tree.topLevelItemCount() == 0:
+                self.footer_label.setText("No accounts yet. Use “Add account” to create one.")
+            else:
+                self.footer_label.setText(
+                    "Double-click an account to bring its game window forward.")
+            return
+        text = f"{n} selected"
+        if n == 1:
+            placement = get_window_placement(self.settings, names[0])
+            if placement:
+                text += (f" · {names[0]}: {placement['width']}x{placement['height']}"
+                         f"+{placement['x']}+{placement['y']}")
+        self.footer_label.setText(text)
+
+    def refresh_list(self):
+        accounts = self.launcher.list_accounts()
+
+        current_selection = set(self.get_selected_names())
+        scroll = self.tree.verticalScrollBar().value()
+        self.tree.setUpdatesEnabled(False)
+        self.tree.clear()
+
+        for acc in accounts:
+            item = QTreeWidgetItem([acc, "Unknown",
+                                    format_last_launched(self.launcher.runtime_dir, acc)])
+            self.tree.addTopLevelItem(item)
+            if acc in current_selection:
+                item.setSelected(True)
+
+        self.apply_filter()
+        self.poll_status()
+        self.tree.setUpdatesEnabled(True)
+        self.tree.verticalScrollBar().setValue(scroll)
+
+    def poll_status(self):
+        running = queued = 0
+        for item in self._items():
+            acc = item.text(0)
+            status = account_status(self.launcher, acc)
+            key = state_key(status)
+            if key == STATE_RUNNING:
+                running += 1
+            elif status == "Queued":
+                queued += 1
+            placement = get_window_placement(self.settings, acc)
+            stamp = format_last_launched_absolute(self.launcher.runtime_dir, acc)
+            # Column 1 tooltip: placement line plus the absolute launch
+            # time; the Last launched cell shows the relative time only.
+            tips = []
+            if placement:
+                tips.append(f"Window: {placement['width']}x{placement['height']}"
+                            f"+{placement['x']}+{placement['y']}")
+            if stamp:
+                tips.append(f"Last launched: {stamp}")
+            item.setToolTip(1, "\n".join(tips))
+            item.setToolTip(2, f"Last launched: {stamp}" if stamp else "")
+            if item.text(1) != status:
                 item.setText(1, status)
-                item.setText(2, format_last_launched(self.launcher.runtime_dir, acc))
-            summary = status_summary(self.launcher)
-            selected = self.get_selected_names()
-            if len(selected) == 1:
-                placement = get_window_placement(self.settings, selected[0])
-                if placement:
-                    summary += (f" · {selected[0]}: {placement['width']}x{placement['height']}"
-                                f"+{placement['x']}+{placement['y']}")
-            self.statusBar().showMessage(summary)
-            self.refresh_log_window()
+            item.setData(1, STATE_ROLE, key)
+            launched = format_last_launched(self.launcher.runtime_dir, acc)
+            if item.text(2) != launched:
+                item.setText(2, launched)
 
-        def add_account(self):
-            name, ok = QInputDialog.getText(self, "New Account", "Enter account name (alphanumeric, no spaces):")
-            if ok and name:
-                try:
-                    validate_account_name(name)
-                except ValueError as e:
-                    QMessageBox.warning(self, "Invalid Name", str(e))
-                    return
-                if create_account_marker(self.launcher, name):
-                    QMessageBox.information(self, "Info", f"Account {name} added. Run 'Configure' to log in and generate Local.dat.")
-                    log_event(f"Added account {name}")
-                    self.refresh_list()
-                else:
-                    QMessageBox.warning(self, "Exists", "Account already exists.")
+        total = self.tree.topLevelItemCount()
+        parts = [f"{total} account{'s' if total != 1 else ''}"]
+        if running:
+            parts.append(f"<span style='color:{self.theme.running.name()}'>"
+                         f"{running} running</span>")
+        if queued:
+            parts.append(f"<span style='color:{self.theme.amber.name()}'>"
+                         f"{queued} queued</span>")
+        self.summary_label.setText(" · ".join(parts))
+        self.update_selection_ui()
+        self.refresh_log_window()
 
-        def rename_account(self):
-            names = self.get_selected_names()
-            if len(names) != 1:
-                QMessageBox.warning(self, "Selection", "Please select exactly one account to rename.")
+    def reload_config(self):
+        """Re-read config.sh and rebuild the launcher in place, so
+        Settings changes apply to the next launch without a restart.
+        The supervisor processes re-read config.sh themselves, so the
+        file is the source of truth; if the new launcher cannot be
+        built (e.g. the data dir moved to another device), the old
+        one is kept and a warning is printed. Returns True when the
+        in-memory launcher was rebuilt."""
+        config = load_config()
+        if not config:
+            return False
+        self.config = config
+        try:
+            launcher = GW2Launcher(config)
+            launcher.setup_dirs()
+        except Exception as e:
+            print(f"Warning: settings saved, but the new launcher could not "
+                  f"be set up ({e}); next launch still uses the new config.")
+            return False
+        self.launcher = launcher
+        return True
+
+    def show_settings_dialog(self):
+        if self.settings_dialog is not None:
+            if self.settings_dialog.isVisible():
+                self.settings_dialog.raise_()
+                self.settings_dialog.activateWindow()
+            else:
+                self.settings_dialog.show()
+            return
+        dlg = SettingsDialog(self, self)
+        self.settings_dialog = dlg
+        dlg.setModal(True)
+        dlg.show()
+
+    def clear_log_window(self):
+        clear_event_log()
+        self.refresh_log_window()
+
+    def on_double_click(self, item, column):
+        name = item.text(0)
+        activate_window(name)
+
+    def add_account(self):
+        name, ok = QInputDialog.getText(self, "New Account", "Enter account name (alphanumeric, no spaces):")
+        if ok and name:
+            try:
+                validate_account_name(name)
+            except ValueError as e:
+                QMessageBox.warning(self, "Invalid Name", str(e))
                 return
+            if create_account_marker(self.launcher, name):
+                QMessageBox.information(self, "Info", f"Account {name} added. Run 'Configure' to log in and generate Local.dat.")
+                log_event(f"Added account {name}")
+                self.refresh_list()
+            else:
+                QMessageBox.warning(self, "Exists", "Account already exists.")
 
-            old_name = names[0]
-            new_name, ok = QInputDialog.getText(self, "Rename Account", "Enter new name:", text=old_name)
-            if ok and new_name and new_name != old_name:
+    def rename_account(self):
+        names = self.get_selected_names()
+        if len(names) != 1:
+            QMessageBox.warning(self, "Selection", "Please select exactly one account to rename.")
+            return
+
+        old_name = names[0]
+        new_name, ok = QInputDialog.getText(self, "Rename Account", "Enter new name:", text=old_name)
+        if ok and new_name and new_name != old_name:
+            try:
+                self.launcher.rename_account(old_name, new_name)
+                log_event(f"Renamed account {old_name} -> {new_name}")
+                self.refresh_list()
+            except Exception as e:
+                QMessageBox.warning(self, "Error", str(e))
+
+    def delete_account(self):
+        names = self.get_selected_names()
+        if not names: return
+
+        if QMessageBox.question(self, "Confirm Delete", f"Are you sure you want to delete {len(names)} account(s)?\nThis action cannot be undone.") == QMessageBox.Yes:
+            for name in names:
                 try:
-                    self.launcher.rename_account(old_name, new_name)
-                    log_event(f"Renamed account {old_name} -> {new_name}")
-                    self.refresh_list()
+                    self.launcher.delete_account(name)
                 except Exception as e:
                     QMessageBox.warning(self, "Error", str(e))
+            log_event(f"Deleted account(s): {', '.join(names)}")
+            self.refresh_list()
 
-        def delete_account(self):
-            names = self.get_selected_names()
-            if not names: return
+    def capture_placement(self):
+        """Store the selected RUNNING account's current window geometry,
+        so every launch puts it back there (tiling)."""
+        names = self.get_selected_names()
+        if len(names) != 1:
+            QMessageBox.warning(self, "Selection", "Please select exactly one running account.")
+            return
+        name = names[0]
+        geom = capture_window_geometry(name)
+        if not geom:
+            QMessageBox.warning(self, "No Window",
+                f"No running game window found for {name}. Run the account first.")
+            log_event(f"Capture placement failed for {name}: no running window")
+            return
+        set_window_placement(self.settings, name, geom)
+        save_settings(self.settings)
+        log_event(f"Captured window placement for {name}: "
+                  f"{geom['width']}x{geom['height']}+{geom['x']}+{geom['y']}")
+        self.poll_status()
 
-            if QMessageBox.question(self, "Confirm Delete", f"Are you sure you want to delete {len(names)} account(s)?\nThis action cannot be undone.") == QMessageBox.Yes:
-                for name in names:
-                    try:
-                        self.launcher.delete_account(name)
-                    except Exception as e:
-                        QMessageBox.warning(self, "Error", str(e))
-                log_event(f"Deleted account(s): {', '.join(names)}")
-                self.refresh_list()
-
-        def capture_placement(self):
-            """Store the selected RUNNING account's current window geometry,
-            so every launch puts it back there (tiling)."""
-            names = self.get_selected_names()
-            if len(names) != 1:
-                QMessageBox.warning(self, "Selection", "Please select exactly one running account.")
-                return
-            name = names[0]
-            geom = capture_window_geometry(name)
-            if not geom:
-                QMessageBox.warning(self, "No Window",
-                    f"No running game window found for {name}. Run the account first.")
-                log_event(f"Capture placement failed for {name}: no running window")
-                return
-            set_window_placement(self.settings, name, geom)
+    def clear_placement(self):
+        names = self.get_selected_names()
+        if len(names) != 1:
+            QMessageBox.warning(self, "Selection", "Please select exactly one account.")
+            return
+        name = names[0]
+        if clear_window_placement(self.settings, name):
             save_settings(self.settings)
-            log_event(f"Captured window placement for {name}: "
-                      f"{geom['width']}x{geom['height']}+{geom['x']}+{geom['y']}")
-            self.poll_status()
+            log_event(f"Cleared stored window placement for {name}")
+        else:
+            QMessageBox.information(self, "Nothing Stored",
+                f"No window placement is stored for {name}.")
+            log_event(f"Clear placement: nothing stored for {name}")
+        self.poll_status()
 
-        def clear_placement(self):
-            names = self.get_selected_names()
-            if len(names) != 1:
-                QMessageBox.warning(self, "Selection", "Please select exactly one account.")
+    def edit_config(self):
+        try:
+            open_config_file()
+        except Exception as e:
+            QMessageBox.critical(self, "Error", str(e))
+
+    def stop_queue(self):
+        n = stop_launch_queue()
+        if not n:
+            log_event("Stop queue: nothing pending")
+
+    def do_action(self, action):
+        names = self.get_selected_names()
+        if not names: return
+
+        if action == "run":
+            # The delay comes from config.sh (GW2_LAUNCH_DELAY),
+            # clamped >= 0 in GW2Launcher; there is no per-batch
+            # override anymore.
+            enqueue_launches(names, self.launcher.launch_delay,
+                             self.launcher.max_clients)
+
+        elif action == "config":
+            if len(names) > 1:
+                QMessageBox.warning(self, "Warning", "Select only one account to configure.")
                 return
             name = names[0]
-            if clear_window_placement(self.settings, name):
-                save_settings(self.settings)
-                log_event(f"Cleared stored window placement for {name}")
-            else:
-                QMessageBox.information(self, "Nothing Stored",
-                    f"No window placement is stored for {name}.")
-                log_event(f"Clear placement: nothing stored for {name}")
+            if QMessageBox.question(self, "Confirm", f"Run {name} in exclusive config mode?") == QMessageBox.Yes:
+                log_event(f"Configure started for {name}")
+                mark_configuring(name)
+                threading.Thread(target=self.run_blocking, args=(name, self.launcher.flags)).start()
+
+        elif action == "update":
+            if QMessageBox.question(self, "Confirm", f"Run updater (-image) for {len(names)} accounts?") != QMessageBox.Yes:
+                return
+
+            log_event(f"Update started for {len(names)} account(s): {', '.join(names)}")
+            threading.Thread(target=update_batch_worker, args=(self.launcher, names), daemon=True).start()
+
+        elif action == "close":
+            for name in names:
+                self.launcher.close_account(name)
+                log_event(f"Closed {name}")
             self.poll_status()
 
-        def edit_config(self):
-            try:
-                open_config_file()
-            except Exception as e:
-                QMessageBox.critical(self, "Error", str(e))
+        elif action == "kill":
+            for name in names:
+                self.launcher.kill_account(name)
+                log_event(f"Killed {name}")
+            self.poll_status()
 
-        def stop_queue(self):
-            n = stop_launch_queue()
-            if not n:
-                log_event("Stop queue: nothing pending")
+        elif action == "clean":
+            for name in names:
+                self.launcher.cleanup_account(name)
+                log_event(f"Cleaned up {name}")
+            self.poll_status()
 
-        def do_action(self, action):
-            names = self.get_selected_names()
-            if not names: return
+    def arrange_grid(self):
+        err = perform_grid_layout(self.launcher, self.launcher.grid_screen,
+                                  self.get_selected_names(), self.launcher.grid_ar)
+        if err:
+            log_event(f"Grid layout failed: {err}")
+            QMessageBox.critical(self, "Error", err)
+        else:
+            log_event(f"Grid layout arranged for {len(self.get_selected_names())} account(s)")
 
-            if action == "run":
-                # The delay comes from config.sh (GW2_LAUNCH_DELAY),
-                # clamped >= 0 in GW2Launcher; there is no per-batch
-                # override anymore.
-                enqueue_launches(names, self.launcher.launch_delay,
-                                 self.launcher.max_clients)
-
-            elif action == "config":
-                if len(names) > 1:
-                    QMessageBox.warning(self, "Warning", "Select only one account to configure.")
-                    return
-                name = names[0]
-                if QMessageBox.question(self, "Confirm", f"Run {name} in exclusive config mode?") == QMessageBox.Yes:
-                    log_event(f"Configure started for {name}")
-                    mark_configuring(name)
-                    threading.Thread(target=self.run_blocking, args=(name, self.launcher.flags)).start()
-
-            elif action == "update":
-                if QMessageBox.question(self, "Confirm", f"Run updater (-image) for {len(names)} accounts?") != QMessageBox.Yes:
-                    return
-
-                log_event(f"Update started for {len(names)} account(s): {', '.join(names)}")
-                threading.Thread(target=update_batch_worker, args=(self.launcher, names), daemon=True).start()
-
-            elif action == "close":
-                for name in names:
-                    self.launcher.close_account(name)
-                    log_event(f"Closed {name}")
-                self.poll_status()
-
-            elif action == "kill":
-                for name in names:
-                    self.launcher.kill_account(name)
-                    log_event(f"Killed {name}")
-                self.poll_status()
-
-            elif action == "clean":
-                for name in names:
-                    self.launcher.cleanup_account(name)
-                    log_event(f"Cleaned up {name}")
-                self.poll_status()
-
-        def arrange_grid(self):
-            err = perform_grid_layout(self.launcher, self.launcher.grid_screen,
-                                      self.get_selected_names(), self.launcher.grid_ar)
-            if err:
-                log_event(f"Grid layout failed: {err}")
-                QMessageBox.critical(self, "Error", err)
-            else:
-                log_event(f"Grid layout arranged for {len(self.get_selected_names())} account(s)")
-
-        def run_blocking(self, name, args):
-            mark_configuring(name)
-            try:
-                self.launcher.run_exclusive(name, args)
-                log_event(f"Configure finished for {name}")
-            except Exception as e:
-                log_event(f"Configure failed for {name}: {e}")
-                print(f"Error: {e}")
-            finally:
-                unmark_configuring(name)
+    def run_blocking(self, name, args):
+        mark_configuring(name)
+        try:
+            self.launcher.run_exclusive(name, args)
+            log_event(f"Configure finished for {name}")
+        except Exception as e:
+            log_event(f"Configure failed for {name}: {e}")
+            print(f"Error: {e}")
+        finally:
+            unmark_configuring(name)

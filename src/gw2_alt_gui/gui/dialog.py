@@ -1,12 +1,16 @@
-"""Qt Settings dialog: one row per config.sh option. Save writes
-the file on disk and reloads it into the running launcher."""
+"""Qt Settings dialog: one row per config.sh option, grouped into cards
+by section. Save writes the file on disk and reloads it into the running
+launcher."""
 import re
 
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -25,155 +29,256 @@ from ..config import (
     read_config_file_values,
     update_config_file_values,
 )
-from ..constants import BUTTON_HEIGHT, CONFIG_FILE
+from ..constants import CONFIG_FILE
 from ..events import log_event
+
+# Control column widths, so every input's right edge lines up.
+TEXT_WIDTH = 300
+AR_WIDTH = 150
+NUMBER_WIDTH = 110
+INPUT_HEIGHT = 32
+
+
+class _NoWheelUnlessFocused(QObject):
+    """Inside a scroll area, the mouse wheel would otherwise change a
+    spin box / combo box the cursor happens to pass over, silently
+    editing a setting. Only let the wheel through once it has focus."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return False
+
+
+def _make_button(text, role=None):
+    btn = QPushButton(text)
+    if role:
+        btn.setProperty("role", role)
+    btn.setCursor(Qt.PointingHandCursor)
+    return btn
 
 
 class SettingsDialog(QDialog):
-        """One row per config.sh option; Save writes the file on disk
-        and reloads it into the running launcher. Cancel discards all
-        changes. Modal (setModal + show, so tests can drive it too)."""
-        def __init__(self, parent, window):
-            super().__init__(parent)
-            self.window = window
-            self.setWindowTitle("Settings")
-            self.resize(640, 560)
-            self.option_rows = {}
-            layout = QVBoxLayout(self)
-            header = QLabel(f"Settings are stored in {CONFIG_FILE}\n"
-                            "Changes apply to the next launch. "
-                            "Rows marked (restart) need the launcher restarted.")
-            header.setWordWrap(True)
-            layout.addWidget(header)
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            body = QWidget()
-            form = QVBoxLayout(body)
-            values = read_config_file_values()
-            section = None
-            for opt in SETTINGS_OPTIONS:
-                if opt["section"] != section:
-                    section = opt["section"]
-                    sec = QLabel(section)
-                    sec.setStyleSheet("font-weight: bold; padding-top: 8px;")
-                    form.addWidget(sec)
-                row = QHBoxLayout()
-                label_text = opt["label"]
-                if opt.get("restart"):
-                    label_text += " (restart)"
-                lbl = QLabel(label_text)
-                lbl.setFixedWidth(180)
-                lbl.setToolTip(opt["help"])
-                row.addWidget(lbl)
-                cur = values.get(opt["name"], opt["default"])
-                kind = opt["kind"]
-                if kind == "bool":
-                    w = QCheckBox()
-                    w.setChecked(cur == "1")
-                elif kind == "int":
-                    w = QSpinBox()
-                    w.setMinimum(opt.get("min", 0))
-                    w.setMaximum(opt.get("max", 64))
-                    try:
-                        w.setValue(int(cur))
-                    except (TypeError, ValueError):
-                        w.setValue(int(opt["default"]))
-                elif kind == "float":
-                    w = QDoubleSpinBox()
-                    w.setMinimum(opt.get("min", 0))
-                    w.setMaximum(3600)
-                    w.setSingleStep(0.5)
-                    try:
-                        w.setValue(float(cur))
-                    except (TypeError, ValueError):
-                        w.setValue(float(opt["default"]))
-                elif kind == "ar":
-                    w = QComboBox()
-                    w.setEditable(True)
-                    w.addItems(AR_CHOICES)
-                    w.setCurrentText(cur)
-                else:
-                    disp = cur
-                    if kind == "flags" and disp.startswith("(") and disp.endswith(")"):
-                        disp = disp[1:-1].strip()
-                    w = QLineEdit(disp)
-                w.setToolTip(opt["help"])
-                row.addWidget(w, 1)
-                form.addLayout(row)
-                self.option_rows[opt["name"]] = {"widget": w, "opt": opt}
-            form.addStretch(1)
-            scroll.setWidget(body)
-            layout.addWidget(scroll)
-            btn_row = QHBoxLayout()
-            btn_row.addStretch()
-            btn_save = QPushButton("Save")
-            btn_save.setFixedHeight(BUTTON_HEIGHT)
-            btn_save.clicked.connect(self._save)
-            btn_cancel = QPushButton("Cancel")
-            btn_cancel.setFixedHeight(BUTTON_HEIGHT)
-            btn_cancel.clicked.connect(self.reject)
-            btn_row.addWidget(btn_save)
-            btn_row.addWidget(btn_cancel)
-            layout.addLayout(btn_row)
+    """One row per config.sh option; Save writes the file on disk
+    and reloads it into the running launcher. Cancel discards all
+    changes. Modal (setModal + show, so tests can drive it too)."""
 
-        def _read_row(self, opt):
-            w = self.option_rows[opt["name"]]["widget"]
-            kind = opt["kind"]
-            if kind == "bool":
-                return "1" if w.isChecked() else "0"
-            if kind == "int":
-                return str(w.value())
-            if kind == "float":
-                return str(w.value())
-            if kind == "ar":
-                return w.currentText().strip()
-            return w.text()
+    def __init__(self, parent, window):
+        super().__init__(parent)
+        self.window = window
+        self.setWindowTitle("Settings")
+        self.resize(760, 680)
+        self.setMinimumSize(600, 440)
+        self.option_rows = {}
+        self._wheel_filter = _NoWheelUnlessFocused(self)
 
-        def _formatted(self, opt, value):
-            """File string for a dialog value; "" means 'clear this
-            option' (optional options only)."""
-            return _option_file_string(opt, value)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(14)
 
-        def _plain(self, opt, value):
-            """Plain value to store for a dialog value: an unchecked
-            optional checkbox means 'clear the option' (""), which
-            update_config_file_values turns into removing its line."""
-            if opt["kind"] == "bool" and opt.get("optional") and value == "0":
-                return ""
-            return value
+        title = QLabel("Settings")
+        f = title.font()
+        f.setBold(True)
+        f.setPointSizeF(f.pointSizeF() + 4)
+        title.setFont(f)
+        root.addWidget(title)
+        sub = QLabel(f"Stored in {CONFIG_FILE}. Changes apply to the next launch; "
+                     "options marked restart need the launcher restarted.")
+        sub.setObjectName("muted")
+        sub.setWordWrap(True)
+        sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        root.addWidget(sub)
 
-        def _save(self):
-            values = read_config_file_values()
-            changes = {}
-            errors = []
-            for opt in SETTINGS_OPTIONS:
-                new = self._read_row(opt)
-                if opt["kind"] == "ar" and new and not re.match(r"^\d+:\d+$", new):
-                    errors.append(f"{opt['label']}: aspect ratio must look like 16:9")
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
+        body = QWidget()
+        body.setAutoFillBackground(False)
+        col = QVBoxLayout(body)
+        col.setContentsMargins(0, 0, 14, 0)    # right gap keeps cards off the scrollbar
+        col.setSpacing(8)
+
+        values = read_config_file_values()
+        card_layout = None
+        section = None
+        for opt in SETTINGS_OPTIONS:
+            if opt["section"] != section:
+                section = opt["section"]
+                if col.count():
+                    col.addSpacing(12)
+                sec = QLabel(section.upper())
+                sec.setObjectName("section")
+                sf = sec.font()
+                sf.setBold(True)
+                sf.setPointSizeF(max(sf.pointSizeF() - 1.5, 7))
+                sf.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
+                sec.setFont(sf)
+                col.addWidget(sec)
+                card = QFrame()
+                card.setObjectName("card")
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(0, 0, 0, 0)
+                card_layout.setSpacing(0)
+                col.addWidget(card)
+            else:
+                sep = QFrame()
+                sep.setObjectName("sep")
+                card_layout.addWidget(sep)
+
+            cur = values.get(opt["name"], opt["default"])
+            w = self._make_input(opt, cur)
+            w.setToolTip(opt["help"])
+            self.option_rows[opt["name"]] = {"widget": w, "opt": opt}
+            card_layout.addWidget(self._make_row(opt, w))
+
+        col.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch()
+        btn_cancel = _make_button("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = _make_button("Save", "primary")
+        btn_save.setDefault(True)
+        btn_save.clicked.connect(self._save)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        root.addLayout(btn_row)
+
+    def _make_input(self, opt, cur):
+        kind = opt["kind"]
+        if kind == "bool":
+            w = QCheckBox()
+            w.setChecked(cur == "1")
+            return w
+        if kind == "int":
+            w = QSpinBox()
+            w.setMinimum(opt.get("min", 0))
+            w.setMaximum(opt.get("max", 64))
+            try:
+                w.setValue(int(cur))
+            except (TypeError, ValueError):
+                w.setValue(int(opt["default"]))
+            w.setFixedWidth(NUMBER_WIDTH)
+        elif kind == "float":
+            w = QDoubleSpinBox()
+            w.setMinimum(opt.get("min", 0))
+            w.setMaximum(3600)
+            w.setSingleStep(0.5)
+            try:
+                w.setValue(float(cur))
+            except (TypeError, ValueError):
+                w.setValue(float(opt["default"]))
+            w.setFixedWidth(NUMBER_WIDTH)
+        elif kind == "ar":
+            w = QComboBox()
+            w.setEditable(True)
+            w.addItems(AR_CHOICES)
+            w.setCurrentText(cur)
+            w.setFixedWidth(AR_WIDTH)
+        else:
+            disp = cur
+            if kind == "flags" and disp.startswith("(") and disp.endswith(")"):
+                disp = disp[1:-1].strip()
+            w = QLineEdit(disp)
+            w.setFixedWidth(TEXT_WIDTH)
+        w.setMinimumHeight(INPUT_HEIGHT)
+        if isinstance(w, (QSpinBox, QDoubleSpinBox, QComboBox)):
+            w.setFocusPolicy(Qt.StrongFocus)
+            w.installEventFilter(self._wheel_filter)
+        return w
+
+    def _make_row(self, opt, widget):
+        """Label + muted help text on the left, input on the right."""
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(20)
+
+        text = QVBoxLayout()
+        text.setSpacing(3)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        lbl = QLabel(opt["label"])
+        lbl.setToolTip(opt["help"])
+        name_row.addWidget(lbl)
+        if opt.get("restart"):
+            badge = QLabel("restart")
+            badge.setObjectName("badge")
+            name_row.addWidget(badge)
+        name_row.addStretch(1)
+        text.addLayout(name_row)
+        help_lbl = QLabel(opt["help"])
+        help_lbl.setObjectName("muted")
+        help_lbl.setWordWrap(True)
+        text.addWidget(help_lbl)
+        lay.addLayout(text, 1)
+        lay.addWidget(widget, 0, Qt.AlignRight | Qt.AlignVCenter)
+        return row
+
+    def _read_row(self, opt):
+        w = self.option_rows[opt["name"]]["widget"]
+        kind = opt["kind"]
+        if kind == "bool":
+            return "1" if w.isChecked() else "0"
+        if kind == "int":
+            return str(w.value())
+        if kind == "float":
+            return str(w.value())
+        if kind == "ar":
+            return w.currentText().strip()
+        return w.text()
+
+    def _formatted(self, opt, value):
+        """File string for a dialog value; "" means 'clear this
+        option' (optional options only)."""
+        return _option_file_string(opt, value)
+
+    def _plain(self, opt, value):
+        """Plain value to store for a dialog value: an unchecked
+        optional checkbox means 'clear the option' (""), which
+        update_config_file_values turns into removing its line."""
+        if opt["kind"] == "bool" and opt.get("optional") and value == "0":
+            return ""
+        return value
+
+    def _save(self):
+        values = read_config_file_values()
+        changes = {}
+        errors = []
+        for opt in SETTINGS_OPTIONS:
+            new = self._read_row(opt)
+            if opt["kind"] == "ar" and new and not re.match(r"^\d+:\d+$", new):
+                errors.append(f"{opt['label']}: aspect ratio must look like 16:9")
+                continue
+            if opt["kind"] == "flags" and (";" in new or "\n" in new):
+                errors.append(f"{opt['label']}: flags must not contain ';' or newlines")
+                continue
+            if opt["kind"] == "int":
+                new = str(max(opt.get("min", 0), int(new)))
+            if opt["kind"] == "float":
+                try:
+                    new = str(max(opt.get("min", 0.0), float(new)))
+                except (TypeError, ValueError):
+                    errors.append(f"{opt['label']}: must be a number")
                     continue
-                if opt["kind"] == "flags" and (";" in new or "\n" in new):
-                    errors.append(f"{opt['label']}: flags must not contain ';' or newlines")
-                    continue
-                if opt["kind"] == "int":
-                    new = str(max(opt.get("min", 0), int(new)))
-                if opt["kind"] == "float":
-                    try:
-                        new = str(max(opt.get("min", 0.0), float(new)))
-                    except (TypeError, ValueError):
-                        errors.append(f"{opt['label']}: must be a number")
-                        continue
-                plain = self._plain(opt, new)
-                formatted = self._formatted(opt, plain)
-                cur_formatted = self._formatted(opt, values.get(opt["name"], opt["default"]))
-                if formatted != cur_formatted:
-                    changes[opt["name"]] = plain
-            if errors:
-                QMessageBox.warning(self, "Invalid Settings", "\n".join(errors))
-                return
-            if changes:
-                changed = update_config_file_values(changes)
-                if changed:
-                    self.window.reload_config()
-                    # Names only — never values (paths can be personal).
-                    log_event(f"Settings changed: {', '.join(changed)}")
-            self.accept()
+            plain = self._plain(opt, new)
+            formatted = self._formatted(opt, plain)
+            cur_formatted = self._formatted(opt, values.get(opt["name"], opt["default"]))
+            if formatted != cur_formatted:
+                changes[opt["name"]] = plain
+        if errors:
+            QMessageBox.warning(self, "Invalid Settings", "\n".join(errors))
+            return
+        if changes:
+            changed = update_config_file_values(changes)
+            if changed:
+                self.window.reload_config()
+                # Names only — never values (paths can be personal).
+                log_event(f"Settings changed: {', '.join(changed)}")
+        self.accept()
