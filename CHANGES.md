@@ -243,3 +243,99 @@ credentials; first login is manual through Configure.
   `settings.json` `launch_delay` persistence removed — config.sh is
   the single source of truth. The field re-syncs after a Settings
   save.
+
+## Refactor — UV project + modules
+
+Branch `refactor/uv-project`, off main `88fdc5e`. No behaviour change for
+valid accounts on a working setup; the entry point and the code layout
+change, everything the launcher does does not.
+
+### UV project
+
+- `pyproject.toml` (declarative): `[project]` name `gw2-alt-gui`,
+  `requires-python >=3.11`, dependency `PySide6`,
+  `[project.scripts] gw2-alt-gui = "gw2_alt_gui.__main__:main"`,
+  hatchling build, `[tool.ruff]` + `[tool.pytest.ini_options]`;
+  `uv.lock` committed; `.python-version` pins 3.12; `.gitignore` covers
+  `.venv/`, `__pycache__/`, `*.pyc`.
+- Entry point migration: `python3 gw2-alt-gui.py` is gone. Run
+  `uv sync && uv run gw2-alt-gui` (or `uv run python -m gw2_alt_gui`).
+  The launch queue spawns supervisors as
+  `python -m gw2_alt_gui --supervisor <name>` instead of re-execing a
+  script path, so it works from the installed console script too.
+- `__main__.py` dispatches `--supervisor` before importing Qt, so the
+  supervisor process no longer imports a GUI toolkit at all (the old
+  single file imported PySide6/tkinter in every supervisor). `--help`
+  prints usage and exits 0 without touching a display.
+
+### Modules (`src/gw2_alt_gui/`, src layout)
+
+- `constants.py` — paths, `BUTTON_HEIGHT`, `DEBUG`.
+- `events.py` — in-memory event log.
+- `proc.py` — subprocess wrappers with DEBUG logging.
+- `safety.py` — account-name validation, `ExclusiveLock`,
+  `safe_unmount`, `backup_existing`, memory-limit command.
+- `config.py` — config defaults, Settings option table, `load_config`,
+  `settings.json` load/save, shell quoting, Lutris import. It never
+  imports Qt: the Lutris prompt goes through `ensure_config_exists()`
+  callbacks supplied by `__main__`, and the Settings-save reload moved
+  to `GW2Window.reload_config()` (it builds a `GW2Launcher`, which
+  `config.py` cannot import without a cycle).
+- `launcher.py` — `GW2Launcher` + `get_drive` / `get_game_exe`.
+- `supervisor.py` — `supervisor_main`, `_is_game_window`.
+- `queue.py` — launch queue + worker, Configure markers, status helpers,
+  `update_batch_worker`.
+- `placement.py` — window placement capture/apply.
+- `tracking.py` — last-launched record/read/format.
+- `windows.py` — xdotool helpers, `get_monitors`, grid layout.
+- `gui/dialog.py` — Qt `SettingsDialog` only.
+- `gui/main_window.py` — Qt `GW2Window` only.
+- `tests/` — pytest smoke tests that run with no display and no game
+  (validation, shell-quote round-trip, defaults single-source, geometry
+  parsing, last-launched formatting).
+
+### Removed
+
+- **Tkinter fallback removed** (one-line note per the README rule; the
+  detail lives here): `GW2TkWindow`, `SettingsDialogTk`, `_ToolTip`,
+  the `--tk` flag, `USE_PYSIDE` branching, and `import tkinter` are
+  gone — about 600 lines of duplicated GUI (a second Settings dialog
+  and a second main window). PySide6 is now the only GUI and a hard
+  dependency. Jerry runs the Qt GUI; the fallback was untested dead
+  weight that doubled every UI change. Deleted
+  `images/user_interface_tk.png` with it; the README no longer
+  references Tkinter.
+- **Duplicated config defaults removed:** `CONFIG_TAIL_DEFAULTS` listed
+  the same five options as `CONFIG_DEFAULTS` with a comment begging to
+  keep them in sync. One list is now the source of truth;
+  `CONFIG_TAIL_NAMES` holds only the tail option *names*, and
+  `_config_tail_lines()` renders their values from `CONFIG_DEFAULTS`.
+  Generated `config.sh` output is byte-identical.
+- **`reload_launcher_config()` removed from `config.py`** (moved, not
+  dropped): it built a `GW2Launcher`, which would have made `config.py`
+  import `launcher.py` while `launcher.py` reads config paths — a cycle.
+  The same code now lives as `GW2Window.reload_config()`.
+
+### Kept, verified live (not dead code)
+
+- `get_monitors()` — called by `perform_grid_layout()`; kept in
+  `windows.py`.
+- `update_batch_worker()` — called by both GUIs' Update action; kept in
+  `queue.py`.
+- `is_valid_account_name()` — called by `GW2Launcher.list_accounts()`
+  to skip planted bad names; kept in `safety.py`.
+- `check_reqs()` — called at GUI startup and supervisor startup; kept.
+- Lutris auto-detect, all safety fixes, queued launching, placement,
+  last-launched, event log, menu bar, Settings dialog, grid layout,
+  config auto-append, memory limits, `_addons` support, retry-once.
+- `settings.json` filename and `config.sh` format unchanged, so
+  Jerry's existing placement data and config keep working.
+
+### Known latent issue, deliberately not fixed here
+
+- `format_option_value()` for `kind == "bool"` tests the truthiness of
+  the dialog's `"1"`/`"0"` *string*, so `"0"` is truthy and unchecking a
+  non-optional boolean (e.g. `WINEESYNC`) records no change. (Optional
+  booleans are unaffected: unchecking clears them via `_plain`.)
+  Pre-existing in the single-file version; fixing it changes Settings
+  save behaviour, so it is left for a separate fix with its own test.

@@ -1,0 +1,577 @@
+"""config.sh handling: defaults (single source of truth), the
+Settings-dialog option table, loading via bash, atomic settings.json
+persistence, shell quoting, and the Lutris first-run import.
+
+This module never imports Qt: GUI prompts go through the callbacks of
+ensure_config_exists(), and reload lives on the Qt window object.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+
+from .constants import (
+    CONFIG_FILE,
+    DEFAULT_CONFIG_DIR,
+    DEFAULT_DATA_DIR,
+    DEFAULT_RUNTIME_DIR,
+    SETTINGS_FILE,
+)
+from .proc import check_output_cmd
+
+
+# Config defaults — the single source of truth. Every GW2_* option the
+# launcher knows, with the value a fresh config gets. The generated
+# templates render the tail block from this list (CONFIG_TAIL_NAMES),
+# the Settings dialog edits them, and ensure_config_complete() appends
+# any that an old config.sh is missing. Values are the exact strings
+# written after `export NAME=` (quotes included).
+CONFIG_DEFAULTS = [
+    ("GW2_BASE_WINEPREFIX", '""'),
+    ("GW2_FLAGS", "()"),
+    ("GW2_ALT_DATA_DIR", f'"{DEFAULT_DATA_DIR}"'),
+    ("GW2_ALT_RUNTIME_DIR", f'"{DEFAULT_RUNTIME_DIR}"'),
+    ("GW2_MEMORY_MAX", '""'),
+    ("GW2_MEMORY_HIGH", '""'),
+    ("GW2_MEMORY_SWAP", '""'),
+    ("GW2_MAX_CLIENTS", '"4"'),
+    ("GW2_LAUNCH_DELAY", '"5"'),
+    ("GW2_DISABLE_WAYLAND_WARNING", '"0"'),
+    ("GW2_GRID_SCREEN", '"0"'),
+    ("GW2_GRID_AR", '"16:9"'),
+]
+CONFIG_TAIL_NAMES = (
+    "GW2_MAX_CLIENTS",
+    "GW2_LAUNCH_DELAY",
+    "GW2_DISABLE_WAYLAND_WARNING",
+    "GW2_GRID_SCREEN",
+    "GW2_GRID_AR",
+)
+# The options rendered as the tail block of every generated config.sh.
+# Their values come from CONFIG_DEFAULTS above — there is no second list.
+
+CONFIG_DEFAULT_COMMENTS = {
+    "GW2_MAX_CLIENTS": "Max number of game clients to run at once (queued launches).",
+    "GW2_LAUNCH_DELAY": "Seconds between queued launches (the Launch-panel Delay field overrides this for one batch).",
+    "GW2_DISABLE_WAYLAND_WARNING": 'Set to "1" to hide the Wayland/xdotool warning at startup.',
+    "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
+    "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
+}
+
+def _config_tail_lines():
+    """The GW2_* option block appended to every generated config.sh."""
+    by_name = dict(CONFIG_DEFAULTS)
+    lines = []
+    for name in CONFIG_TAIL_NAMES:
+        comment = CONFIG_DEFAULT_COMMENTS.get(name)
+        if comment:
+            lines.append(f"# {comment}")
+        lines.append(f"export {name}={by_name[name]}")
+    return "\n".join(lines)
+
+def ensure_config_exists(ask_yes_no=None, notify=None):
+    """Create config.sh on first run (Lutris import or a blank template).
+
+    The GUI prompts go through callbacks so this module never imports
+    Qt: ``ask_yes_no(title, message)`` returns True to auto-configure
+    from Lutris, ``notify(kind, title, message)`` reports success /
+    failure (kind is "info" or "warning"). With no callbacks the Lutris
+    prompt is skipped and messages go to stdout. Returns True when a
+    config already existed (or was imported); False when a blank
+    template was written and the user still has to fill it in.
+    """
+    if not DEFAULT_CONFIG_DIR.exists():
+        DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    if CONFIG_FILE.exists():
+        ensure_config_complete()
+        return True
+
+    def _notify(kind, title, message):
+        if notify is not None:
+            notify(kind, title, message)
+        else:
+            print(f"{title}: {message}")
+
+    # Check for Lutris installation and try to auto-configure
+    lutris_info = None
+    if shutil.which("lutris"):
+        try:
+            output = check_output_cmd(["lutris", "-l"], text=True, stderr=subprocess.STDOUT)
+            for line in output.splitlines():
+                parts = [p.strip() for p in line.split('|')]
+                # Format: ID | Name | Identifier | Runner | Path
+                if len(parts) >= 5 and "Guild Wars 2" in parts[1]:
+                    path = parts[4]
+                    identifier = parts[2]
+                    msg = (f"Found Guild Wars 2 installed via Lutris.\n"
+                           f"Path: {path}\n\nDo you want to auto-configure?")
+                    should_configure = False
+                    if ask_yes_no is not None:
+                        should_configure = bool(ask_yes_no("Lutris Detected", msg))
+                    if should_configure:
+                        lutris_info = (identifier, path)
+                    break
+        except Exception as e:
+            print(f"Lutris detection failed: {e}")
+
+    if lutris_info:
+        ident, path = lutris_info
+        try:
+            out_msg = check_output_cmd(
+                ["lutris", "--output-script", ident],
+                text=True, stderr=subprocess.STDOUT)
+
+            script_path = None
+            for line in out_msg.splitlines():
+                if "Wrote script to:" in line:
+                    script_path = line.split("Wrote script to:", 1)[1].strip().strip("'")
+                    break
+
+            if not script_path or not os.path.exists(script_path):
+                raise Exception(f"Could not parse script path from output: {out_msg}")
+
+            with open(script_path, 'r') as f:
+                script_content = f.read()
+            os.remove(script_path)
+
+            exports = []
+            for line in script_content.splitlines():
+                l = line.strip()
+                if l.startswith("export "):
+                    exports.append(l)
+
+            content = f"""# Set this to the path to where the GW2 WINE prefix is located.
+export GW2_BASE_WINEPREFIX="{path}"
+# see https://wiki.guildwars2.com/wiki/Command_line_arguments for options
+#export GW2_FLAGS=(-mapLoadinfo -nosound -windowed)
+export GW2_FLAGS=()
+# Optionally set where Local.dat and the graphics xml files will be stored
+#export GW2_ALT_DATA_DIR="{DEFAULT_DATA_DIR}"
+# Optionally set where the mountpoints and log files will be created
+#export GW2_ALT_RUNTIME_DIR="{DEFAULT_RUNTIME_DIR}"
+
+# Environment Variables from Lutris:
+""" + "\n".join(exports) + "\n" + _config_tail_lines() + "\n"
+
+            with open(CONFIG_FILE, 'w') as f:
+                f.write(content)
+            ensure_config_complete()
+
+            _notify("info", "Success",
+                    f"Configuration successfully imported from Lutris for {path}.")
+            return True
+        except Exception as e:
+            _notify("warning", "Error", f"Failed to generate config from Lutris: {e}")
+            # Fallback to default creation
+
+    # Default config creation if auto-config declined or failed
+    with open(CONFIG_FILE, 'w') as f:
+        f.write(f"""# Set this to the path to where the GW2 WINE prefix is located.
+export GW2_BASE_WINEPREFIX=""
+# see https://wiki.guildwars2.com/wiki/Command_line_arguments for options
+#export GW2_FLAGS=(-mapLoadinfo -nosound -windowed)
+export GW2_FLAGS=()
+# Optionally set where Local.dat and the graphics xml files will be stored
+#export GW2_ALT_DATA_DIR="{DEFAULT_DATA_DIR}"
+# Optionally set where the mountpoints and log files will be created
+#export GW2_ALT_RUNTIME_DIR="{DEFAULT_RUNTIME_DIR}"
+
+# From Iiridayn's github page
+# For a system without a Lutris install, I was able to run the game with the following environment:
+
+export WINEARCH="win64"
+
+export WINEESYNC="1"
+export WINEFSYNC="1"
+export WINE_LARGE_ADDRESS_AWARE="1"
+
+export __GL_SHADER_DISK_CACHE="1"
+export __GL_SHADER_DISK_CACHE_PATH="$GW2_BASE_WINEPREFIX"
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+
+# Save RAM - too chatty
+export DXVK_LOG_LEVEL="none"
+export WINEDEBUG="-all"
+
+{_config_tail_lines()}
+""")
+    return False
+
+def ensure_config_complete():
+    """Append any known GW2_* option missing from config.sh, with its
+    default value from CONFIG_DEFAULTS. Existing lines count as present
+    whether live or commented-out, so nothing is ever duplicated;
+    everything else in the file is preserved byte-for-byte. Returns the
+    names added (empty when the file is already complete). This is what
+    migrates an old config — e.g. one predating GW2_MAX_CLIENTS or the
+    Grid options — on the next launch. Never raises: a failure here
+    must not stop the launcher from starting."""
+    if not CONFIG_FILE.exists():
+        return []
+    try:
+        text = CONFIG_FILE.read_text()
+    except Exception as e:
+        print(f"Warning: could not read {CONFIG_FILE} to complete it: {e}")
+        return []
+    missing = []
+    for name, default in CONFIG_DEFAULTS:
+        if not re.search(rf"(?m)^\s*#?\s*export\s+{re.escape(name)}\s*=", text):
+            missing.append((name, default))
+    if not missing:
+        return []
+    lines = ["", "# Options added by the launcher (were missing; defaults):"]
+    lines += [f"export {name}={default}" for name, default in missing]
+    new_text = text
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    new_text += "\n".join(lines) + "\n"
+    try:
+        CONFIG_FILE.write_text(new_text)
+    except Exception as e:
+        print(f"Warning: could not update {CONFIG_FILE}: {e}")
+        return []
+    added = [name for name, _ in missing]
+    print(f"Added missing config options to {CONFIG_FILE}: {', '.join(added)}")
+    return added
+
+def load_config():
+    """
+    Sources the shell config file and extracts environment variables.
+    We do this via bash to correctly handle the shell syntax and arrays.
+    """
+    if not CONFIG_FILE.exists():
+        return None
+
+    # Script to dump variables in a parseable format
+    dump_script = f"""
+    source "{CONFIG_FILE}"
+    echo "CONF_WINEPREFIX::$GW2_BASE_WINEPREFIX"
+    echo "CONF_WINE::$WINE"
+    echo "CONF_MEMMAX::$GW2_MEMORY_MAX"
+    echo "CONF_MEMHIGH::$GW2_MEMORY_HIGH"
+    echo "CONF_MEMSWAP::$GW2_MEMORY_SWAP"
+    echo "CONF_DATA::$GW2_ALT_DATA_DIR"
+    echo "CONF_RUNTIME::$GW2_ALT_RUNTIME_DIR"
+    echo "CONF_MAXCLIENTS::$GW2_MAX_CLIENTS"
+    echo "CONF_LAUNCHDELAY::$GW2_LAUNCH_DELAY"
+    echo "CONF_NOWAYLANDWARN::$GW2_DISABLE_WAYLAND_WARNING"
+    echo "CONF_GRIDSCREEN::$GW2_GRID_SCREEN"
+    echo "CONF_GRIDAR::$GW2_GRID_AR"
+    # Handle Flags Array
+    if [[ ! "$(declare -p GW2_FLAGS 2>/dev/null)" =~ "declare -a" ]]; then
+        read -ra GW2_FLAGS <<< "$GW2_FLAGS"
+    fi
+    for flag in "${{GW2_FLAGS[@]}}"; do
+        echo "CONF_FLAG::$flag"
+    done
+    """
+
+    try:
+        result = check_output_cmd(['/bin/bash', '-c', dump_script], text=True)
+    except subprocess.CalledProcessError as e:
+        print(f"Error loading config: {e}")
+        return None
+
+    config = {
+        'GW2_BASE_WINEPREFIX': '',
+        'WINE': 'wine',
+        'GW2_MEMORY_MAX': '',
+        'GW2_MEMORY_HIGH': '',
+        'GW2_MEMORY_SWAP': '',
+        'GW2_ALT_DATA_DIR': str(DEFAULT_DATA_DIR),
+        'GW2_ALT_RUNTIME_DIR': str(DEFAULT_RUNTIME_DIR),
+        'GW2_MAX_CLIENTS': 4,
+        'GW2_LAUNCH_DELAY': 5.0,
+        'GW2_DISABLE_WAYLAND_WARNING': False,
+        'GW2_GRID_SCREEN': 0,
+        'GW2_GRID_AR': "16:9",
+        'GW2_FLAGS': [],
+    }
+
+    for line in result.splitlines():
+        if '::' not in line: continue
+        key, val = line.split('::', 1)
+        if key == 'CONF_WINEPREFIX': config['GW2_BASE_WINEPREFIX'] = val
+        elif key == 'CONF_WINE' and val: config['WINE'] = val
+        elif key == 'CONF_MEMMAX': config['GW2_MEMORY_MAX'] = val
+        elif key == 'CONF_MEMHIGH': config['GW2_MEMORY_HIGH'] = val
+        elif key == 'CONF_MEMSWAP': config['GW2_MEMORY_SWAP'] = val
+        elif key == 'CONF_DATA' and val: config['GW2_ALT_DATA_DIR'] = val
+        elif key == 'CONF_RUNTIME' and val: config['GW2_ALT_RUNTIME_DIR'] = val
+        elif key == 'CONF_MAXCLIENTS' and val:
+            try:
+                config['GW2_MAX_CLIENTS'] = max(1, int(val))
+            except ValueError:
+                pass
+        elif key == 'CONF_LAUNCHDELAY' and val:
+            try:
+                config['GW2_LAUNCH_DELAY'] = max(0.0, float(val))
+            except ValueError:
+                pass
+        elif key == 'CONF_NOWAYLANDWARN':
+            config['GW2_DISABLE_WAYLAND_WARNING'] = val.strip() == '1'
+        elif key == 'CONF_GRIDSCREEN' and val:
+            try:
+                config['GW2_GRID_SCREEN'] = max(0, int(val))
+            except ValueError:
+                pass
+        elif key == 'CONF_GRIDAR' and val:
+            config['GW2_GRID_AR'] = val.strip()
+        elif key == 'CONF_FLAG': config['GW2_FLAGS'].append(val)
+
+    return config
+
+def load_settings():
+    # GUI state only. Screen/aspect-ratio used to live here; Grid Layout
+    # now reads them from config.sh (GW2_GRID_SCREEN / GW2_GRID_AR), so
+    # they are no longer defaults — an old settings.json may still carry
+    # them, but nothing reads them anymore. Same for the launch delay:
+    # it used to persist here as launch_delay, but the default now comes
+    # from config.sh (GW2_LAUNCH_DELAY); the Launch-panel Delay field is
+    # a per-batch override only and is never written back.
+    defaults = {"window_placements": {}}
+    if SETTINGS_FILE.exists():
+        try:
+            with open(SETTINGS_FILE, 'r') as f:
+                data = json.load(f)
+                defaults.update(data)
+        except Exception:
+            pass
+    return defaults
+
+def save_settings(settings):
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_name(SETTINGS_FILE.name + '.tmp')
+        with open(tmp, 'w') as f:
+            json.dump(settings, f, indent=4)
+        os.replace(tmp, SETTINGS_FILE)
+    except Exception as e:
+        print(f"Failed to save settings: {e}")
+
+AR_CHOICES = ["16:9", "16:10", "4:3", "21:9", "32:9"]
+
+SETTINGS_OPTIONS = [
+    # Launcher
+    {"name": "GW2_BASE_WINEPREFIX", "kind": "path", "default": "",
+     "label": "Wine prefix", "help": "Path to the GW2 WINE prefix.",
+     "section": "Launcher"},
+    {"name": "WINE", "kind": "text", "default": "wine",
+     "label": "Wine command", "help": "Wine launcher command (wine, umu-run, ...).",
+     "section": "Launcher"},
+    {"name": "GW2_FLAGS", "kind": "flags", "default": "()",
+     "label": "GW2 flags", "help": "Command-line flags for the game, space-separated.",
+     "section": "Launcher"},
+    {"name": "GW2_ALT_DATA_DIR", "kind": "path", "default": str(DEFAULT_DATA_DIR),
+     "label": "Data dir", "help": "Where Local.dat and graphics files are stored.",
+     "section": "Launcher"},
+    {"name": "GW2_ALT_RUNTIME_DIR", "kind": "path", "default": str(DEFAULT_RUNTIME_DIR),
+     "label": "Runtime dir", "help": "Where mountpoints and log files are created.",
+     "section": "Launcher"},
+    {"name": "GW2_MAX_CLIENTS", "kind": "int", "default": "4", "min": 1, "max": 64,
+     "label": "Max clients", "help": "Max game clients to run at once (queued launches).",
+     "section": "Launcher"},
+    {"name": "GW2_LAUNCH_DELAY", "kind": "float", "default": "5", "min": 0,
+     "label": "Launch delay (s)", "help": "Seconds between queued launches. The Launch-panel Delay field overrides this for one batch only.",
+     "section": "Launcher"},
+    {"name": "GW2_DISABLE_WAYLAND_WARNING", "kind": "bool", "default": "0",
+     "label": "Hide Wayland warning", "help": "Hide the Wayland/xdotool warning at startup.",
+     "section": "Launcher", "restart": True},
+    # Grid layout
+    {"name": "GW2_GRID_SCREEN", "kind": "int", "default": "0", "min": 0, "max": 16,
+     "label": "Grid screen", "help": "Screen index for Grid Layout (0 = first screen).",
+     "section": "Grid layout"},
+    {"name": "GW2_GRID_AR", "kind": "ar", "default": "16:9",
+     "label": "Grid aspect ratio", "help": "Target aspect ratio for Grid Layout.",
+     "section": "Grid layout"},
+    # Memory limits
+    {"name": "GW2_MEMORY_MAX", "kind": "text", "default": "",
+     "label": "Memory max", "help": "systemd-run MemoryMax, e.g. 8G (empty = no limit).",
+     "section": "Memory limits"},
+    {"name": "GW2_MEMORY_HIGH", "kind": "text", "default": "",
+     "label": "Memory high", "help": "systemd-run MemoryHigh, e.g. 6G (empty = unset).",
+     "section": "Memory limits"},
+    {"name": "GW2_MEMORY_SWAP", "kind": "text", "default": "",
+     "label": "Memory swap max", "help": "systemd-run MemorySwapMax, e.g. 2G (empty = unset).",
+     "section": "Memory limits"},
+    # Wine environment
+    {"name": "WINEARCH", "kind": "text", "default": "win64",
+     "label": "Wine arch", "help": "Wine architecture (win64).",
+     "section": "Wine environment"},
+    {"name": "WINEESYNC", "kind": "bool", "default": "1",
+     "label": "Esync", "help": "WINEESYNC (eventfd-based sync).",
+     "section": "Wine environment"},
+    {"name": "WINEFSYNC", "kind": "bool", "default": "1",
+     "label": "Fsync", "help": "WINEFSYNC (futex-based sync).",
+     "section": "Wine environment"},
+    {"name": "WINE_LARGE_ADDRESS_AWARE", "kind": "bool", "default": "1",
+     "label": "Large address aware", "help": "WINE_LARGE_ADDRESS_AWARE.",
+     "section": "Wine environment"},
+    {"name": "__GL_SHADER_DISK_CACHE", "kind": "bool", "default": "1",
+     "label": "GL shader disk cache", "help": "__GL_SHADER_DISK_CACHE.",
+     "section": "Wine environment"},
+    {"name": "__GL_SHADER_DISK_CACHE_PATH", "kind": "path", "default": "$GW2_BASE_WINEPREFIX",
+     "label": "GL shader cache path", "help": "__GL_SHADER_DISK_CACHE_PATH.",
+     "section": "Wine environment"},
+    {"name": "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "kind": "bool", "default": "1",
+     "label": "GL shader cache skip cleanup", "help": "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP.",
+     "section": "Wine environment"},
+    {"name": "DXVK_LOG_LEVEL", "kind": "text", "default": "none",
+     "label": "DXVK log level", "help": "DXVK_LOG_LEVEL (none, error, warn, info, debug).",
+     "section": "Wine environment"},
+    {"name": "WINEDEBUG", "kind": "text", "default": "-all",
+     "label": "Wine debug", "help": "WINEDEBUG channels (-all silences Wine output).",
+     "section": "Wine environment"},
+    # Lutris / GPU — optional: only written when set; clearing removes the line.
+    {"name": "PROTONPATH", "kind": "text", "default": "",
+     "label": "Proton path", "help": "PROTONPATH (Lutris/umu Proton build).",
+     "section": "Lutris / GPU", "optional": True},
+    {"name": "UMU_LOG", "kind": "bool", "default": "",
+     "label": "umu log", "help": "UMU_LOG: log umu-run activity.",
+     "section": "Lutris / GPU", "optional": True},
+    {"name": "DRI_PRIME", "kind": "text", "default": "",
+     "label": "DRI_PRIME", "help": "DRI_PRIME GPU selector, e.g. 1002:73bf.",
+     "section": "Lutris / GPU", "optional": True},
+    {"name": "VK_ICD_FILENAMES", "kind": "text", "default": "",
+     "label": "VK ICD filenames", "help": "VK_ICD_FILENAMES (Vulkan driver JSON).",
+     "section": "Lutris / GPU", "optional": True},
+    {"name": "VK_DRIVER_FILES", "kind": "text", "default": "",
+     "label": "VK driver files", "help": "VK_DRIVER_FILES (Vulkan driver JSON).",
+     "section": "Lutris / GPU", "optional": True},
+    {"name": "WINEDLLOVERRIDES", "kind": "text", "default": "",
+     "label": "Wine DLL overrides", "help": "WINEDLLOVERRIDES, e.g. dxgi=n,b.",
+     "section": "Lutris / GPU", "optional": True},
+    {"name": "LD_LIBRARY_PATH", "kind": "text", "default": "",
+     "label": "LD library path", "help": "LD_LIBRARY_PATH (Lutris runtime libs).",
+     "section": "Lutris / GPU", "optional": True},
+]
+
+def _unquote_shell(raw):
+    """Undo shell quoting on a config value: double quotes (with $VAR
+    expansion preserved), single quotes, or a bare word (trailing
+    comments stripped)."""
+    raw = raw.strip()
+    if raw.startswith('"'):
+        out = []
+        i = 1
+        while i < len(raw):
+            c = raw[i]
+            if c == '\\' and i + 1 < len(raw):
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                return ''.join(out)
+            out.append(c)
+            i += 1
+        return ''.join(out)
+    if raw.startswith("'"):
+        end = raw.find("'", 1)
+        return raw[1:end] if end != -1 else raw[1:]
+    return raw.split('#', 1)[0].strip()
+
+def shell_quote_value(value):
+    """Double-quote a value for config.sh. Backslashes and double quotes
+    are escaped; $VAR expansion is preserved, matching the template
+    (e.g. __GL_SHADER_DISK_CACHE_PATH="$GW2_BASE_WINEPREFIX")."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+def read_config_file_values():
+    """Current config.sh values as {name: unquoted value}, live export
+    lines only (commented-out lines do not count)."""
+    values = {}
+    if not CONFIG_FILE.exists():
+        return values
+    try:
+        text = CONFIG_FILE.read_text()
+    except Exception:
+        return values
+    for line in text.splitlines():
+        m = re.match(r'^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$', line)
+        if m:
+            values[m.group(1)] = _unquote_shell(m.group(2))
+    return values
+
+def format_option_value(opt, value):
+    """The exact string written after `export NAME=` for a dialog value.
+    Returns "" to mean 'clear this option' (see update_config_file_values)."""
+    kind = opt["kind"]
+    if kind == "bool":
+        return "1" if value else "0"
+    if kind == "flags":
+        inner = value.strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1].strip()
+        return f"({inner})" if inner else "()"
+    if kind == "int":
+        # Ints are quoted in config.sh like every other value
+        # (the template writes export GW2_MAX_CLIENTS="4").
+        return shell_quote_value(str(int(value)))
+    if kind == "float":
+        # Floats are quoted the same way (the template writes
+        # export GW2_LAUNCH_DELAY="5"); str(float(...)) canonicalises
+        # "5" to "5.0", which parses back to the same value.
+        return shell_quote_value(str(float(value)))
+    return shell_quote_value(str(value))
+
+def _option_file_string(opt, plain_value):
+    """The exact string written after `export NAME=` for a plain value,
+    or "" to mean 'clear this option' (optional options only)."""
+    if plain_value == "" and opt.get("optional"):
+        return ""
+    return format_option_value(opt, plain_value)
+
+def update_config_file_values(changes):
+    """Write option values to config.sh on disk. `changes` maps name ->
+    the PLAIN value (unquoted; quoting/wrapping is done here per the
+    option's kind — see format_option_value), or "" to clear the option.
+    Clearing an optional option removes its line; clearing a template
+    option writes an empty value (e.g. export GW2_MEMORY_MAX="").
+    A live export line is updated in place; a commented-out line is
+    replaced in place; a missing line is appended. Returns the names
+    actually changed."""
+    if not CONFIG_FILE.exists():
+        return []
+    try:
+        lines = CONFIG_FILE.read_text().splitlines()
+    except Exception as e:
+        print(f"Warning: could not read {CONFIG_FILE}: {e}")
+        return []
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    changed = []
+    for name, plain_value in changes.items():
+        opt = by_name.get(name, {})
+        try:
+            new_value = _option_file_string(opt, plain_value)
+        except (TypeError, ValueError):
+            print(f"Warning: skipping unformattable value for {name}")
+            continue
+        live_re = re.compile(rf"^\s*export\s+{re.escape(name)}\s*=.*$")
+        com_re = re.compile(rf"^\s*#\s*export\s+{re.escape(name)}\s*=.*$")
+        live_idx = next((i for i, l in enumerate(lines) if live_re.match(l)), None)
+        com_idx = next((i for i, l in enumerate(lines) if com_re.match(l)), None)
+        if new_value == "":
+            if live_idx is not None:
+                del lines[live_idx]
+                changed.append(name)
+            continue
+        new_line = f"export {name}={new_value}"
+        if live_idx is not None:
+            if lines[live_idx] != new_line:
+                lines[live_idx] = new_line
+                changed.append(name)
+        elif com_idx is not None:
+            lines[com_idx] = new_line
+            changed.append(name)
+        else:
+            lines.append(new_line)
+            changed.append(name)
+    if changed:
+        try:
+            CONFIG_FILE.write_text("\n".join(lines) + "\n")
+        except Exception as e:
+            print(f"Warning: could not write {CONFIG_FILE}: {e}")
+            return []
+    return changed
