@@ -31,7 +31,7 @@ def get_monitors():
 def activate_window(name):
     validate_account_name(name)
     try:
-        res = check_output_cmd(["xdotool", "search", "--name", f"Guild Wars 2 - {re.escape(name)}"], text=True).strip()
+        res = check_output_cmd(["xdotool", "search", "--name", f"^Guild Wars 2 - {re.escape(name)}$"], text=True).strip()
         if res:
             run_cmd(["xdotool", "windowactivate", res.splitlines()[0]])
     except Exception:
@@ -52,6 +52,8 @@ def create_account_marker(launcher, name):
     return False
 
 def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
+    """Tile the selected accounts' running windows in a grid. Returns
+    the number of windows arranged, or an error string."""
     monitors = get_monitors()
     if not monitors:
         return "Could not detect monitors via xrandr."
@@ -68,7 +70,7 @@ def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
         wids = []
         for name in selected_names:
             try:
-                res = check_output_cmd(["xdotool", "search", "--name", f"Guild Wars 2 - {re.escape(name)}"], text=True).strip()
+                res = check_output_cmd(["xdotool", "search", "--name", f"^Guild Wars 2 - {re.escape(name)}$"], text=True).strip()
                 if res:
                     wids.extend(res.splitlines())
             except:
@@ -77,7 +79,7 @@ def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
         pass 
 
     if not wids:
-        return None 
+        return "No running game windows found for the selected accounts."
 
     n = len(wids)
     cols = math.ceil(math.sqrt(n))
@@ -85,6 +87,8 @@ def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
     
     cell_w = monitor['width'] // cols
     cell_h = monitor['height'] // rows
+    if cell_w <= 0 or cell_h <= 0:
+        return f"Monitor {screen_idx} has no usable size."
     
     # Parse aspect ratio
     try:
@@ -94,6 +98,11 @@ def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
         else:
             target_ar = float(ar_str)
     except:
+        target_ar = 16/9
+
+    # A zero, negative, infinite, or NaN ratio is not a shape:
+    # fall back to 16:9 instead of sizing a degenerate window.
+    if not (target_ar > 0) or not math.isfinite(target_ar):
         target_ar = 16/9
         
     for i, wid in enumerate(wids):
@@ -112,6 +121,10 @@ def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
             # Cell is taller, constrain by width
             win_w = cell_w
             win_h = int(win_w / target_ar)
+
+        # Clamp to the cell: rounding must never overflow it.
+        win_w = max(1, min(win_w, cell_w))
+        win_h = max(1, min(win_h, cell_h))
         
         win_x = cell_x + (cell_w - win_w) // 2
         win_y = cell_y + (cell_h - win_h) // 2
@@ -119,4 +132,4 @@ def perform_grid_layout(launcher, screen_idx, selected_names, ar_str="16:9"):
         run_cmd(["xdotool", "windowsize", wid, str(win_w), str(win_h)])
         run_cmd(["xdotool", "windowmove", wid, str(win_x), str(win_y)])
     
-    return None
+    return n

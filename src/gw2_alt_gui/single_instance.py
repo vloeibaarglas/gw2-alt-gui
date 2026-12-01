@@ -81,7 +81,10 @@ class SingleInstanceLock:
         self._fd = None
 
     def __enter__(self):
-        self.acquire()
+        if not self.acquire():
+            raise RuntimeError(
+                f"Another copy of the launcher is already running "
+                f"(lock file {self.path} is held).")
         return self
 
     def __exit__(self, *exc):

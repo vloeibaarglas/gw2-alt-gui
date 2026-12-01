@@ -13,7 +13,7 @@ and the login window makes it sound:
   confirmed live with xprop), and the login form has not changed in
   a decade. The LOG IN button sits at the same place in that window
   every time.
-* The offset is MEASURED from Jerry's real captures, not guessed,
+* The offset is MEASURED from real captures, not guessed,
   and expressed as FRACTIONS of the window size, so the click math
   uses the live geometry: the white "LOG IN" text centre in the
   black-background capture is (122, 584) in 1120x976, i.e.
@@ -25,7 +25,7 @@ and the login window makes it sound:
   two measurements agree within 8 px; the fractions reproduce
   (122, 584) exactly at the gated size, in the middle of a ~137 px
   wide clickable face. The earlier stripped fraction (0.105w/0.634h,
-  y=619) is NOT reused: its y is 34 px below the measured button.
+  y=619) is NOT reused: its y is ~35 px below the measured button.
   The fractions are for robustness of the click math, not a licence
   to click other-sized windows: the 1120x976 size gate still applies.
 * A single untouched account already proved the coordinate mapping:
@@ -39,7 +39,7 @@ Safety invariants — a click is never a guess:
   is not the login window: no click, retry later. The patcher needs
   no size test here: the supervisor already tells patcher from game
   by the owning process's cmdline (Gw2.exe vs Gw2-64.exe), so a
-  patcher window never reaches this code — and Jerry's flow has no
+  patcher window never reaches this code — and this setup has no
   separate patcher window at all (the game opens straight to login
   as Gw2-64.exe).
 * The window must be active first (see _ensure_active), and the
@@ -102,7 +102,7 @@ from .proc import check_output_cmd, run_cmd
 LOGIN_WINDOW_WIDTH = 1120
 LOGIN_WINDOW_HEIGHT = 976
 # Centre of the LOG IN button as fractions of the window size,
-# measured from Jerry's real captures (see the module docstring):
+# measured from real captures (see the module docstring):
 # the white LOG IN text centre is (122, 584) in 1120x976, and the
 # orange button face maps to (129.5, 585) — the two agree within
 # 8 px. The fractions reproduce (122, 584) exactly at the gated
@@ -385,6 +385,16 @@ def _find_coverer(wid, sx, sy):
     return None
 
 
+def _window_exists(wid):
+    """True when xdotool can still see the window id at all (the name
+    may be empty — only the exit code decides)."""
+    try:
+        check_output_cmd(["xdotool", "getwindowname", str(wid)], text=True)
+        return True
+    except Exception:
+        return False
+
+
 def _verify_left_login_size(wid, clicked_mono):
     """Poll the window size until it leaves the 1120x976 login size
     or CLICK_VERIFY_TIMEOUT_SECS pass since the click. Returns
@@ -394,6 +404,16 @@ def _verify_left_login_size(wid, clicked_mono):
     while True:
         geom = _window_geometry(wid)
         if geom is None:
+            # Unreadable geometry is not proof the window is gone:
+            # xdotool itself can fail. Only a window that no longer
+            # exists counts as left; anything else is unverified, so
+            # the retry budget is spent instead of marking the launch
+            # done. (Known residual: a click that actually succeeded
+            # but went unverified waits out the deadline without a
+            # second click landing, since the window is no longer
+            # login-size.)
+            if _window_exists(wid):
+                return False, "could not read window geometry"
             return True, "window is gone"
         if not is_login_size(geom):
             return True, (f"window is now "

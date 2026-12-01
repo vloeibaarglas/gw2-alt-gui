@@ -84,7 +84,7 @@ saved by the game at Configure.
 
 `CONFIG_DEFAULTS` in `config.py` is the single source of truth: every
 `GW2_*` option the launcher knows, with the value a fresh config
-gets. Three things render from it, and nothing duplicates it:
+gets. Two things render from it, and nothing duplicates it:
 
 * the tail block of every generated `config.sh` (`CONFIG_TAIL_NAMES`
   is the subset rendered there, with per-option comments from
@@ -92,10 +92,13 @@ gets. Three things render from it, and nothing duplicates it:
 * `ensure_config_complete()`, which appends any option an old
   `config.sh` is missing, with its default — existing lines count as
   present whether live or commented-out, so nothing is ever
-  duplicated and existing values are never overwritten;
-* the Settings dialog's option table (`SETTINGS_OPTIONS`), one dict
-  per option with a `kind` (`path`, `text`, `flags`, `int`, `float`,
-  `bool`, `choice`, `ar`), a `label`, `help`, and a `section`.
+  duplicated and existing values are never overwritten.
+
+The Settings dialog's option table (`SETTINGS_OPTIONS`) is a separate
+hand-written list that must mirror `CONFIG_DEFAULTS`: one dict per
+option with a `kind` (`path`, `text`, `flags`, `int`, `float`,
+`bool`, `choice`, `ar`), a `label`, `help`, and a `section`. A test
+asserts the two lists agree on every overlapping default.
 
 `load_config()` sources `config.sh` through bash (so shell syntax
 and arrays parse correctly) and dumps the values as `CONF_*::`
@@ -118,7 +121,7 @@ thread that starts a supervisor whenever fewer than
 `GW2_MAX_CLIENTS` are running, sleeping `GW2_LAUNCH_DELAY` between
 starts. Accounts already queued or running are skipped; Stop Queue
 clears pending launches and leaves running games alone. The worker
-exits when the queue is drained.
+exits only when the queue is empty AND no supervisors are running.
 
 **Supervisor** (`supervisor.py`, one process per account):
 
@@ -210,7 +213,7 @@ and the login window makes it sound:
   same coordinates, so the two measurements agree within 8 px; the
   fractions reproduce (122, 584) exactly at the gated size, in the
   middle of a ~137 px wide clickable face. The earlier stripped
-  fraction (0.105w/0.634h, y=619) is NOT reused: its y is 34 px
+  fraction (0.105w/0.634h, y=619) is NOT reused: its y is ~35 px
   below the measured button. The fractions are for robustness of
   the click math, not a licence to click other-sized windows: the
   1120x976 size gate still applies.
@@ -254,11 +257,12 @@ One attempt (`attempt_login_click`) proceeds in order:
    origin + the fractional offset applied to the live size. The
    pointer position is saved first and restored after.
 6. **Verification, without a screenshot**: after a 3 s settle, poll
-   the window size until it leaves 1120x976 or 15 s pass. The game
-   can take a few seconds to leave the login screen, so a slow
-   transition is not a miss. A window gone entirely (id invalid)
-   also counts as left: the game either transitioned or exited,
-   and either way there is nothing left to click.
+   the window size until it leaves 1120x976 or 15 s from the click
+   (settle included). The game can take a few seconds to leave the
+   login screen, so a slow transition is not a miss. A window gone
+   entirely (id invalid) also counts as left: the game either
+   transitioned or exited, and either way there is nothing left to
+   click.
 
 The state machine (`LoginClickState`, one per launch attempt):
 
@@ -302,11 +306,12 @@ attempt to raise the running window.
 ## GUI
 
 `gui/main_window.py` (`GW2Window`): a horizontal `QSplitter` (account
-tree left, action panel right, capped at 240 px), a filter box over
-the tree, and a status bar. The account list shows Account Name,
-Status, and Last Launched (relative time; absolute time in the
-tooltip). Columns are auto-sized with a padding buffer; the splitter
-handle is 6 px with opaque resize.
+tree left, action panel right, capped at 300 px), a filter box over
+the tree, and a summary label above it plus a footer label below.
+The account list shows Account Name, Status, and Last Launched
+(relative time; absolute time in the tooltip). Columns are
+auto-sized with a padding buffer; the splitter handle is 12 px
+with opaque resize.
 
 Menus: **Accounts** (Add account… · Rename… · Delete… · separator ·
 Select all · Select running · Clear selection), **Layout** (Save
@@ -367,10 +372,8 @@ driver runs the game as an XWayland window (works); Wine on its
 Wayland driver makes it a native Wayland window (`xdotool` blind —
 rename and grid layout silently do nothing). The same blindness
 applies to the stacking check (see above). Decisive pre-flight:
-launch one GW2 instance, then `xdotool search --onlyvisible --name
-"^Guild Wars 2$"` — a window id back means window handling works
-under the setup; empty means an X11 session at login or Wine forced
-onto its X11 driver is needed.
+see the README's Wayland section — it keeps the full command
+(`xdotool search --onlyvisible --name "^Guild Wars 2( - .*)?$"`).
 
 ## Testing
 

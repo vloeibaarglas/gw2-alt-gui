@@ -416,6 +416,8 @@ def test_attempt_confirms_when_window_is_gone(monkeypatch):
             if calls["n"] <= 2:
                 return "X=100\nY=50\nWIDTH=1120\nHEIGHT=976\nSCREEN=0\n"
             raise AssertionError("window gone")
+        if cmd[:2] == ["xdotool", "getwindowname"]:
+            raise AssertionError("window gone")
         if cmd[:2] == ["xdotool", "getactivewindow"]:
             return "12345"
         raise AssertionError(f"unexpected xdotool call: {cmd}")
@@ -430,6 +432,41 @@ def test_attempt_confirms_when_window_is_gone(monkeypatch):
     assert clicked
     assert confirmed
     assert "window is gone" in reason
+
+
+def test_attempt_unverified_when_geometry_fails_but_window_exists(monkeypatch):
+    # xdotool fails to read the geometry after the click, but the
+    # window still exists: that is UNVERIFIED, not "gone" — the
+    # click must not be marked confirmed.
+    fake_run = _FakeRun()
+    calls = {"n": 0}
+
+    def fake_check_output(cmd, **kwargs):
+        if cmd[:2] == ["xdotool", "getmouselocation"]:
+            return "X=10\nY=20\nSCREEN=0\nWINDOW=99\n"
+        if cmd[:2] == ["xdotool", "getwindowgeometry"]:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return "X=100\nY=50\nWIDTH=1120\nHEIGHT=976\nSCREEN=0\n"
+            raise AssertionError("geometry unreadable")
+        if cmd[:2] == ["xdotool", "getwindowname"]:
+            return "Guild Wars 2 - alt\n"
+        if cmd[:2] == ["xdotool", "getactivewindow"]:
+            return "12345"
+        raise AssertionError(f"unexpected xdotool call: {cmd}")
+
+    monkeypatch.setattr(
+        lc.shutil, "which",
+        lambda name: f"/usr/bin/{name}" if name == "xdotool" else None)
+    monkeypatch.setattr(lc, "run_cmd", fake_run)
+    monkeypatch.setattr(lc, "check_output_cmd", fake_check_output)
+    _stub_clock(monkeypatch)
+    clicked, confirmed, reason = attempt_login_click("12345")
+    assert clicked
+    assert not confirmed
+    assert "could not read window geometry" in reason
+    _, clicks = _click_calls(fake_run)
+    assert clicks == [["xdotool", "click", "1"]]
 
 
 def test_no_template_machinery_left_in_module():

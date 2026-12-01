@@ -39,7 +39,7 @@ def find_account_window(name):
     "Guild Wars 2 - <name>")."""
     try:
         res = check_output_cmd(["xdotool", "search", "--name",
-                                f"Guild Wars 2 - {re.escape(name)}"], text=True).strip()
+                                f"^Guild Wars 2 - {re.escape(name)}$"], text=True).strip()
     except Exception:
         return None
     return res.splitlines()[0] if res else None

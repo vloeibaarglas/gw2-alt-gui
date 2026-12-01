@@ -39,6 +39,50 @@ NUMBER_WIDTH = 110
 INPUT_HEIGHT = 32
 
 
+def _spin_maximum(opt, cur, cast, default_max):
+    """Maximum for an int/float spin box: the declared maximum, raised
+    to cover the current value, so an untouched out-of-range value is
+    never silently clamped (and rewritten) on Save. Only the maximum
+    is raised — a below-minimum value is invalid and the Save-time
+    min-clamp is deliberate validation."""
+    try:
+        current = cast(cur)
+    except (TypeError, ValueError):
+        return opt.get("max", default_max)
+    try:
+        declared = cast(opt.get("max", default_max))
+    except (TypeError, ValueError):
+        return current
+    return max(declared, current)
+
+
+def validate_aspect_ratio(text):
+    """Error string when an aspect-ratio value is not N:M with both
+    parts positive integers, else None. A zero component (e.g.
+    "0:5") would make the grid layout divide by zero or size a
+    degenerate window, so it is rejected here, not just downstream."""
+    m = re.match(r"^(\d+):(\d+)$", text)
+    if not m or int(m.group(1)) == 0 or int(m.group(2)) == 0:
+        return "aspect ratio must look like 16:9"
+    return None
+
+
+FLAGS_FORBIDDEN = (";", "\n", '"', "$", "`", "(", ")")
+
+
+def validate_flags_value(text):
+    """Error string when a flags value contains a character that would
+    break config.sh on save, else None. The flags are written bare
+    inside parens, so ; " $ ` ( ) and newlines must be rejected —
+    ; would split the export, $ and ` would execute, ( ) would turn
+    the value into an arithmetic expression."""
+    for ch in FLAGS_FORBIDDEN:
+        if ch in text:
+            return (f"flags must not contain {ch!r} "
+                    "(it would break config.sh)")
+    return None
+
+
 class _NoWheelUnlessFocused(QObject):
     """Inside a scroll area, the mouse wheel would otherwise change a
     spin box / combo box the cursor happens to pass over, silently
@@ -159,7 +203,7 @@ class SettingsDialog(QDialog):
         if kind == "int":
             w = QSpinBox()
             w.setMinimum(opt.get("min", 0))
-            w.setMaximum(opt.get("max", 64))
+            w.setMaximum(_spin_maximum(opt, cur, int, 64))
             try:
                 w.setValue(int(cur))
             except (TypeError, ValueError):
@@ -168,7 +212,7 @@ class SettingsDialog(QDialog):
         elif kind == "float":
             w = QDoubleSpinBox()
             w.setMinimum(opt.get("min", 0))
-            w.setMaximum(3600)
+            w.setMaximum(_spin_maximum(opt, cur, float, 3600))
             w.setSingleStep(0.5)
             try:
                 w.setValue(float(cur))
@@ -263,16 +307,20 @@ class SettingsDialog(QDialog):
         errors = []
         for opt in SETTINGS_OPTIONS:
             new = self._read_row(opt)
-            if opt["kind"] == "ar" and new and not re.match(r"^\d+:\d+$", new):
-                errors.append(f"{opt['label']}: aspect ratio must look like 16:9")
-                continue
+            if opt["kind"] == "ar" and new:
+                ar_error = validate_aspect_ratio(new)
+                if ar_error:
+                    errors.append(f"{opt['label']}: {ar_error}")
+                    continue
             if opt["kind"] == "choice" and new not in opt["choices"]:
                 errors.append(f"{opt['label']}: must be one of "
                               f"{', '.join(opt['choices'])}")
                 continue
-            if opt["kind"] == "flags" and (";" in new or "\n" in new):
-                errors.append(f"{opt['label']}: flags must not contain ';' or newlines")
-                continue
+            if opt["kind"] == "flags":
+                flags_error = validate_flags_value(new)
+                if flags_error:
+                    errors.append(f"{opt['label']}: {flags_error}")
+                    continue
             if opt["kind"] == "int":
                 new = str(max(opt.get("min", 0), int(new)))
             if opt["kind"] == "float":
