@@ -38,6 +38,20 @@ def test_format_option_value_int_float_quoted():
     assert format_option_value(float_opt, "5") == '"5.0"'
 
 
+def test_format_option_value_bool_string_zero_is_falsy():
+    # Regression: the dialog passes plain values as the strings "1"/"0",
+    # and "0" is truthy in Python, so unchecking a non-optional bool
+    # (e.g. WINEESYNC) used to format as "1" and record no change.
+    bool_opt = {"kind": "bool"}
+    assert format_option_value(bool_opt, "0") == "0"
+    assert format_option_value(bool_opt, "1") == "1"
+    assert format_option_value(bool_opt, "0") != format_option_value(bool_opt, "1")
+    assert format_option_value(bool_opt, False) == "0"
+    assert format_option_value(bool_opt, True) == "1"
+    assert format_option_value(bool_opt, "true") == "1"
+    assert format_option_value(bool_opt, "false") == "0"
+
+
 def test_defaults_single_source():
     # The old CONFIG_TAIL_DEFAULTS list is gone: the tail renders from
     # CONFIG_DEFAULTS, and the tail names are a subset of its names.
