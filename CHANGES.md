@@ -15,6 +15,33 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## Readiness-gated launch queue (Gw2Launcher's mechanism, ported)
+
+Launches are now strictly sequential on login readiness, not just
+slot availability. The queue worker waits for the previously started
+supervisor's login phase to resolve before starting the next launch:
+the supervisor writes `<runtime>/<name>.login-status` (`clicked` /
+`gave-up` / `disabled` / `exited` / `window-never-found` / `error`)
+exactly once per run, and the gate also releases when the supervisor
+process exits or after 90 s — every wait has a timeout, so a dead
+window can never wedge the queue. `GW2_MAX_CLIENTS` still caps
+concurrently running games and `GW2_LAUNCH_DELAY` is still the
+minimum gap between starts. A stale status file is cleared before
+spawning. This is the fix for a dozen queued launches fighting for
+foreground (refused activations, the attention-bell beep, missed
+clicks, and logins tripping ArenaNet's per-IP throttle); 21 accounts
+take longer wall-clock to all reach login, but each one lands.
+Alongside it: a 3 s cross-account LOG IN click spacing backstop
+(shared `<runtime>/.last-login-click` stamp); BoundsWatcher-style
+drift correction that re-applies placement for up to 15 s when the
+window drifts and aborts permanently on a user drag; launch-behind
+(the window is renamed and placed only when a click attempt is
+actually due, never on first sighting); and per-account temp
+isolation (`TMP`/`TEMP` point at the Temp folder inside the
+account's overlay prefix). No credential handling was added — the
+click is still the only automation, and the geometric click itself
+is unchanged. 257 tests pass (215 + 42 new), ruff clean.
+
 ## 64e751c — Audit cleanup: anchor window search, apply Wine env options, fix supervisor/queue/grid edge cases, docs + polish (2026-12-01)
 
 Three parallel read-only audits (correctness/bugs/security; code-vs-docs

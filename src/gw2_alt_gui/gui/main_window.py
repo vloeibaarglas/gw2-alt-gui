@@ -792,9 +792,13 @@ class GW2Window(QMainWindow):
         if action == "run":
             # The delay comes from config.sh (GW2_LAUNCH_DELAY),
             # clamped >= 0 in GW2Launcher; there is no per-batch
-            # override anymore.
+            # override anymore. The runtime dir goes too: the worker
+            # needs it for the readiness gate (it waits for each
+            # supervisor's login-status file before starting the
+            # next launch).
             enqueue_launches(names, self.launcher.launch_delay,
-                             self.launcher.max_clients)
+                             self.launcher.max_clients,
+                             self.launcher.runtime_dir)
 
         elif action == "config":
             if len(names) > 1:

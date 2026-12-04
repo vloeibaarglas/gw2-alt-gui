@@ -91,9 +91,11 @@ wrong window is still caught by the size verification and retried,
 bounded at 3 clicks — so the Wayland case is bounded, not silent.
 On a pure X11 desktop the check is complete.
 """
+import os
 import re
 import shutil
 import time
+from pathlib import Path
 
 from .placement import parse_window_geometry
 from .proc import check_output_cmd, run_cmd
@@ -182,6 +184,64 @@ def _window_geometry(wid):
     except Exception:
         return None
     return parse_window_geometry(out)
+
+
+# Cross-account LOG IN click spacing (Gw2Launcher's login limiter,
+# as a cheap backstop). Serialized, readiness-gated launches already
+# space clicks by the launch duration; this only guards the
+# pathological case — a crash-relaunched account clicking while
+# another account is also clicking — against ArenaNet's per-IP
+# login throttle. A shared timestamp file in the runtime dir records
+# the last click (wall clock, so it is comparable across processes
+# and boots); each supervisor waits until LOGIN_CLICK_SPACING_SECS
+# have passed since it before clicking, then records its own click.
+# Not a config knob: 3 s is a floor, not a tuning target, and it is
+# deliberately NOT GW2_LOGIN_CLICK_RETRY_SECS (that is the per-launch
+# retry interval, a different thing).
+LOGIN_CLICK_SPACING_SECS = 3.0
+LOGIN_CLICK_STAMP_FILENAME = ".last-login-click"
+
+
+def _click_stamp_path(runtime_dir):
+    return Path(runtime_dir) / LOGIN_CLICK_STAMP_FILENAME
+
+
+def wait_login_click_spacing(runtime_dir, now=None, sleep=None):
+    """Sleep until LOGIN_CLICK_SPACING_SECS have passed since the
+    last recorded cross-account LOG IN click. No-op when there is no
+    stamp yet, the stamp is unreadable, or it lies in the future
+    (stale from a clock change — never sleep on a guess). The sleep
+    is capped at the spacing itself. `sleep` is resolved at call
+    time (not bound as a default) so tests can stub the clock."""
+    if runtime_dir is None:
+        return
+    if sleep is None:
+        sleep = time.sleep
+    now = time.time() if now is None else now
+    try:
+        last = float(_click_stamp_path(runtime_dir).read_text().strip())
+    except Exception:
+        return
+    if last > now:
+        return
+    delay = LOGIN_CLICK_SPACING_SECS - (now - last)
+    if delay > 0:
+        sleep(min(delay, LOGIN_CLICK_SPACING_SECS))
+
+
+def record_login_click(runtime_dir, now=None):
+    """Record a LOG IN click time (atomic temp file + rename, never
+    raises — a failed write only weakens the backstop)."""
+    if runtime_dir is None:
+        return
+    now = time.time() if now is None else now
+    try:
+        target = _click_stamp_path(runtime_dir)
+        tmp = Path(str(target) + ".tmp")
+        tmp.write_text(f"{now}\n")
+        os.replace(tmp, target)
+    except Exception:
+        pass
 
 
 def get_mouse_location():
@@ -625,12 +685,19 @@ class LoginClickState:
         self.done = True
 
 
-def maybe_click_login(state, wid, name, now, log=print):
+def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None):
     """One auto-click step for the supervisor loop. No-op when the
     feature is off, done, or not due yet; logs state changes and the
     first skip reason only, so the per-account log stays terse — except
     that every click is logged (at most MAX_CLICKS_PER_LAUNCH of them),
-    because a click is the event the log is for."""
+    because a click is the event the log is for.
+
+    `spacing_dir` is the runtime dir holding the shared last-click
+    stamp: before clicking, the step waits out the cross-account
+    spacing (see wait_login_click_spacing) and records its own click
+    afterwards, so two accounts never click LOG IN within
+    LOGIN_CLICK_SPACING_SECS of each other. None skips the spacing
+    (the supervisor always passes its runtime dir)."""
     if state is None or state.done:
         return
     if state.expired(now):
@@ -644,7 +711,10 @@ def maybe_click_login(state, wid, name, now, log=print):
     if not state.should_attempt(now):
         return
     state.note_attempt(now)
+    wait_login_click_spacing(spacing_dir)
     clicked, confirmed, reason = attempt_login_click(wid, state)
+    if clicked:
+        record_login_click(spacing_dir)
     if clicked and confirmed:
         state.mark_clicked()
         log(f"Auto-clicked LOG IN for {name}: {reason}.")

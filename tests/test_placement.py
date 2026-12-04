@@ -98,3 +98,137 @@ def test_find_account_window_missing_is_none(monkeypatch):
     )
     assert find_account_window("missing") is None
 
+
+
+# --- PlacementDriftWatcher ---
+
+from gw2_alt_gui.placement import PlacementDriftWatcher
+
+TARGET = {"x": 0, "y": 0, "width": 1120, "height": 976}
+
+
+class _FakeWindow:
+    """A window whose geometry the test moves around; apply() records
+    the re-applications."""
+
+    def __init__(self, geom):
+        self.geom = dict(geom)
+        self.applied = []
+
+    def read(self, wid):
+        return dict(self.geom)
+
+    def apply(self, wid, geom):
+        self.applied.append(dict(geom))
+        self.geom = dict(geom)
+
+
+def _watcher(fake, now=1000.0, deadline_secs=15):
+    return PlacementDriftWatcher("12345", TARGET,
+                                 deadline_secs=deadline_secs,
+                                 read_geom=fake.read, apply=fake.apply,
+                                 now=now)
+
+
+def test_drift_watcher_done_after_two_holds():
+    fake = _FakeWindow(TARGET)
+    watcher = _watcher(fake)
+    assert watcher.poll(now=1000.0) == "watching"  # first hold
+    assert watcher.poll(now=1005.0) == "done"  # second hold
+    assert watcher.finished
+    assert fake.applied == []  # never drifted, never re-applied
+
+
+def test_drift_watcher_reapplies_stable_drift_then_holds():
+    # The window manager moved the window once and left it there:
+    # re-apply the target, then it holds.
+    fake = _FakeWindow({"x": 500, "y": 300, "width": 1120, "height": 976})
+    watcher = _watcher(fake)
+    assert watcher.poll(now=1000.0) == "watching"
+    assert fake.applied == [TARGET]
+    assert watcher.poll(now=1005.0) == "watching"  # first hold
+    assert watcher.poll(now=1010.0) == "done"  # second hold
+
+
+def test_drift_watcher_reapplies_when_apply_does_not_stick():
+    # The re-apply does not stick (the window stays where the WM put
+    # it): the next read is the same drifted geometry, so it is
+    # stable drift again — re-applied, bounded by the deadline, not
+    # mistaken for a user drag.
+    drifted = {"x": 500, "y": 300, "width": 1120, "height": 976}
+    reads = [dict(drifted), dict(drifted), dict(TARGET), dict(TARGET)]
+    applied = []
+
+    def read(wid):
+        return dict(reads.pop(0))
+
+    watcher = PlacementDriftWatcher("12345", TARGET, read_geom=read,
+                                    apply=lambda w, g: applied.append(dict(g)),
+                                    now=1000.0, deadline_secs=30)
+    assert watcher.poll(now=1000.0) == "watching"
+    assert watcher.poll(now=1005.0) == "watching"
+    assert len(applied) == 2
+    assert watcher.poll(now=1010.0) == "watching"  # first hold
+    assert watcher.poll(now=1015.0) == "done"
+
+
+def test_drift_watcher_aborts_on_user_drag():
+    # First read at target (hold 1); then the window jumps somewhere
+    # that is neither the previous reading nor the target: the user
+    # dragged it — stop correcting, never fight the user.
+    fake = _FakeWindow(TARGET)
+    watcher = _watcher(fake)
+    assert watcher.poll(now=1000.0) == "watching"
+    fake.geom = {"x": 900, "y": 700, "width": 1120, "height": 976}
+    assert watcher.poll(now=1005.0) == "aborted"
+    assert watcher.finished
+    assert fake.applied == []
+    # A later poll is a no-op: the abort sticks.
+    assert watcher.poll(now=1010.0) == "aborted"
+
+
+def test_drift_watcher_aborts_when_game_leaves_login_size():
+    # The game window resizing out of the login size reads as a jump
+    # too: correction stops (the click has resolved by then anyway).
+    fake = _FakeWindow(TARGET)
+    watcher = _watcher(fake)
+    assert watcher.poll(now=1000.0) == "watching"
+    fake.geom = {"x": 0, "y": 0, "width": 1920, "height": 1080}
+    assert watcher.poll(now=1005.0) == "aborted"
+
+
+def test_drift_watcher_expires_at_deadline():
+    fake = _FakeWindow({"x": 500, "y": 300, "width": 1120, "height": 976})
+    watcher = _watcher(fake, deadline_secs=15)
+    assert watcher.poll(now=1000.0) == "watching"
+    assert watcher.poll(now=1016.0) == "expired"
+    assert watcher.finished
+
+
+def test_drift_watcher_unreadable_geometry_keeps_watching():
+    # xdotool failing to read is not drift: keep watching until the
+    # deadline (or a readable geometry) instead of aborting.
+    reads = [None, dict(TARGET), dict(TARGET)]
+
+    def read(wid):
+        return reads.pop(0)
+
+    watcher = PlacementDriftWatcher("12345", TARGET, read_geom=read,
+                                    apply=lambda w, g: None, now=1000.0)
+    assert watcher.poll(now=1000.0) == "watching"
+    assert watcher.poll(now=1005.0) == "watching"
+    assert watcher.poll(now=1010.0) == "done"
+
+
+def test_drift_watcher_small_nudge_reapplies_not_aborts():
+    # A few px of window-manager nudging after a drifted reading is
+    # within tolerance of the last reading: re-applied as stable
+    # drift, not a user drag. (A nudge from exactly the target would
+    # count as "at target" — the tolerance is 8 px either way.)
+    fake = _FakeWindow({"x": 500, "y": 300, "width": 1120, "height": 976})
+    watcher = _watcher(fake)
+    assert watcher.poll(now=1000.0) == "watching"  # re-applied
+    assert fake.applied == [TARGET]
+    fake.geom = {"x": 505, "y": 300, "width": 1120, "height": 976}
+    assert watcher.poll(now=1005.0) == "watching"  # re-applied again
+    assert fake.applied == [TARGET, TARGET]

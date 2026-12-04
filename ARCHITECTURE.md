@@ -29,13 +29,19 @@ src/gw2_alt_gui/
   config.py        config.sh defaults (single source of truth), Settings
                    option table, loading via bash, shell quoting, Lutris import
   launcher.py      GW2Launcher: overlays, exclusive runs, account lifecycle
-  supervisor.py    Supervisor process: mount, launch Wine, rename window,
+  supervisor.py    Supervisor process: mount, launch Wine, hunt the
+                   window, click LOG IN, write the login status,
                    guaranteed cleanup
-  queue.py         Queued multi-launch worker, Configure markers, status
-  placement.py     Per-account window placement (capture/apply)
+  queue.py         Queued multi-launch worker (readiness-gated),
+                   Configure markers, status
+  login_status.py  Login-phase status file (<name>.login-status):
+                   the readiness gate's signal
+  placement.py     Per-account window placement (capture/apply) +
+                   drift correction
   tracking.py      Last-launched timestamps + relative-time display
   windows.py       xdotool helpers: activate, grid layout, monitors
   login_click.py   LOG IN auto-click: geometric click + stacking check
+                   + cross-account click spacing
   single_instance.py  Non-blocking flock guard (one launcher window)
   gui/
     dialog.py      Qt Settings dialog (one row per config.sh option)
@@ -73,7 +79,7 @@ toolkit:
 | `~/.config/gw2alts/config.sh` | All settings (see below). |
 | `~/.config/gw2alts/settings.json` | GUI state only: per-account window placements. |
 | `~/.local/share/gw2alts/` | One `<name>.dat` per account (its `Local.dat`; 0-byte = not configured), `<name>.xml` graphics settings, an optional `upper/` template dir and `_addons/`. |
-| `~/.cache/gw2alts/` | Runtime state: overlay mount dirs (`<name>/`, `upper-<name>/`, `work-<name>/`), `<name>.pid`, `<name>.log` / `<name>.err`, `<name>.launched` stamps, `launcher.lock`. Disposable. |
+| `~/.cache/gw2alts/` | Runtime state: overlay mount dirs (`<name>/`, `upper-<name>/`, `work-<name>/`), `<name>.pid`, `<name>.log` / `<name>.err`, `<name>.launched` stamps, `<name>.login-status` (readiness-gate outcome), `.last-login-click` (shared click-spacing stamp), `launcher.lock`. Disposable. |
 
 Data and runtime dirs are movable via `GW2_ALT_DATA_DIR` /
 `GW2_ALT_RUNTIME_DIR`. No passwords or credential-like data are
@@ -117,11 +123,26 @@ with the same guards: `max_clients` ≥ 1, `launch_delay` ≥ 0,
 ## Launch flow
 
 **Queue** (`queue.py`). Run enqueues names; the worker is a daemon
-thread that starts a supervisor whenever fewer than
-`GW2_MAX_CLIENTS` are running, sleeping `GW2_LAUNCH_DELAY` between
-starts. Accounts already queued or running are skipped; Stop Queue
-clears pending launches and leaves running games alone. The worker
-exits only when the queue is empty AND no supervisors are running.
+thread that starts supervisors strictly one at a time, serialized on
+*readiness*, not just slot availability — Gw2Launcher's discipline,
+ported (see `login_status.py`). After starting a supervisor, the
+worker waits for that account's login phase to resolve before
+starting the next launch: the supervisor writes
+`<runtime>/<name>.login-status` (`clicked` / `gave-up` / `disabled`
+/ `exited` / `window-never-found` / `error`) when its login phase
+resolves, and the gate also releases when the supervisor process
+exits or after `LOGIN_GATE_TIMEOUT_SECS` (90 s), so a dead window
+can never wedge the queue — every wait has a timeout (Gw2Launcher's
+indefinite waits are the bug, not the feature). `GW2_MAX_CLIENTS`
+still caps concurrently RUNNING games and `GW2_LAUNCH_DELAY` is
+still the minimum gap between starts; the gate is additional.
+A stale status file is cleared before spawning, so a leftover from
+an earlier run cannot satisfy the gate early. Accounts already
+queued or running are skipped; Stop Queue clears pending launches
+and leaves running games alone. The worker exits only when the
+queue is empty AND no supervisors are running. The cost is
+throughput: 21 accounts take longer wall-clock to all reach login,
+but each one lands instead of fighting the others for foreground.
 
 **Supervisor** (`supervisor.py`, one process per account):
 
@@ -145,7 +166,12 @@ exits only when the queue is empty AND no supervisors are running.
    optionally wrapped in the `systemd-run` memory-limit command.
    Output goes to `<name>.log` (truncated on the first attempt,
    appended on the retry); the pid file is written once the process
-   exists.
+   exists. The game's environment (`game_env()`) is the ambient
+   environment plus the configured Wine options, with `WINEPREFIX`
+   set to the account's overlay — and `TMP`/`TEMP` pointed at the
+   `Temp` folder inside that prefix (created in step 2), so the
+   ambient `/tmp` never leaks into the game and two clients never
+   share temp files.
 4. **Window hunt**, every 5 s for the life of the game (no time cap):
    `xdotool search --onlyvisible --name "^Guild Wars 2( -
    <name>)?$"` — the pattern matches the window before and after
@@ -157,11 +183,28 @@ exits only when the queue is empty AND no supervisors are running.
    supervisor's game pid (up to 5 levels). Unreadable cmdline
    accepts the window; skipping a real game window is the failure,
    accepting a patcher is only a cosmetic rename. On first sighting
-   the window is renamed to `Guild Wars 2 - <name>`, the stored
-   placement is applied once, "Launched" is confirmed only when the
-   renamed window is found alive, and the auto-click state is
-   created. Once rename + placement are done and the click is done
-   or given up, the loop idles until the game exits.
+   the window is only logged and the auto-click state is created —
+   the window is NOT renamed or placed yet (launch-behind, below).
+   The rename to `Guild Wars 2 - <name>`, the stored placement,
+   and "Launched" confirmation (only when the renamed window is
+   found alive) happen only when a click attempt is actually due,
+   inside the click path; the window is never touched just because
+   it appeared, so a launch cannot yank focus while the user is busy
+   or other accounts are still launching. (Auto-click off is the
+   exception: the window is prepared on sighting and the login
+   phase resolves immediately as `disabled`.) After placement, a
+   `PlacementDriftWatcher` re-applies the target geometry for up to
+   15 s when the window drifts from it, until it holds for 2
+   consecutive checks — and aborts permanently when the window
+   jumps somewhere that is neither the previous reading nor the
+   target (the user dragged it, or the game left the login size),
+   so the correction never fights the user. Once the click is done
+   or given up, the loop idles until the game exits. The login
+   phase writes `<name>.login-status` exactly once per run:
+   `clicked` / `gave-up` on click resolution, `disabled` when the
+   feature is off, `exited` / `window-never-found` when the game
+   exits first, `error` on setup failure — the queue's readiness
+   gate reads it (see Queue above).
 5. **Cleanup is guaranteed**: signal handlers (`SIGTERM`, `SIGINT`)
    raise, and `try/finally` + `atexit` run `cleanup()`, which
    terminates the game (10 s grace, then kill), runs `wineserver -k`
@@ -185,7 +228,9 @@ ceil(sqrt(n))`, `rows = ceil(n / cols)`; each cell is fitted to the
 target aspect ratio and centred), placement capture/apply
 (`settings.json` `window_placements`, validated `{x, y, width,
 height}`, applied once per launch by the supervisor, which re-reads
-`settings.json` fresh since the GUI's copy may be stale).
+`settings.json` fresh since the GUI's copy may be stale) plus
+`PlacementDriftWatcher` drift correction for up to 15 s after
+placement (see step 4 above).
 `tracking.py` records a confirmed launch as an ISO-8601 UTC
 timestamp in `<name>.launched` (temp file + rename) and renders it
 as relative time ("2 days ago") with the absolute time in the
@@ -281,6 +326,14 @@ The state machine (`LoginClickState`, one per launch attempt):
   is benign; a wrong click is never attempted: the size gate, the
   active check, the fresh-geometry re-read, and the stacking check
   all have to pass first.
+* **Cross-account spacing**: a cheap backstop against ArenaNet's
+  per-IP login throttle. The serialized queue already spaces clicks
+  by the launch duration; in addition, each supervisor waits until
+  3 s have passed since the last recorded LOG IN click across
+  accounts (shared stamp `<runtime>/.last-login-click`, wall clock)
+  before clicking, and records its own click afterwards. 3 s is a
+  constant, not a config knob, and it is deliberately NOT
+  `GW2_LOGIN_CLICK_RETRY_SECS` (the per-launch retry interval).
 * **Logging**: every click is logged; "not yet" reasons log only
   when the reason changes, so the per-account log stays terse.
   Supervisor messages — including the auto-click lines — go to the

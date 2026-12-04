@@ -416,3 +416,34 @@ def test_setup_account_staging_failure_cleans_up(tmp_path, monkeypatch):
         launcher.setup_account("acct")
     for d in ("acct", "upper-acct", "work-acct"):
         assert not (launcher.runtime_dir / d).exists()
+
+
+# --- per-account TMP isolation (item 5) -------------------------------
+
+def test_game_env_points_tmp_at_the_account_prefix(
+        tmp_path, monkeypatch):
+    # The ambient TMP (typically /tmp, shared by every client) must
+    # not leak into the game: TMP/TEMP point at the Temp folder
+    # inside this account's prefix, which the overlay makes
+    # per-account.
+    monkeypatch.setenv("TMP", "/tmp")
+    monkeypatch.setenv("TEMP", "/tmp")
+    launcher = _launcher(tmp_path)
+    env = launcher.game_env(str(tmp_path / "runtime" / "alt1"))
+    from gw2_alt_gui.safety import current_username
+    expected = f"C:\\users\\{current_username()}\\Temp"
+    assert env["TMP"] == expected
+    assert env["TEMP"] == expected
+
+
+def test_game_env_tmp_without_ambient_tmp(tmp_path, monkeypatch):
+    # Even with no ambient TMP at all, the game gets an explicit
+    # in-prefix TEMP (Wine would default here anyway; explicit is
+    # immune to whatever the launcher was started with).
+    monkeypatch.delenv("TMP", raising=False)
+    monkeypatch.delenv("TEMP", raising=False)
+    launcher = _launcher(tmp_path)
+    env = launcher.game_env(str(tmp_path / "runtime" / "alt1"))
+    assert env["TMP"].startswith("C:\\users\\")
+    assert env["TMP"].endswith("\\Temp")
+    assert env["TEMP"] == env["TMP"]

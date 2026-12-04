@@ -237,3 +237,223 @@ def test_supervisor_no_relaunch_marker_suppresses_retry(
     err = tmp_path / "alt1.err"
     assert err.exists()
     assert "Game exited with code 1" in err.read_text()
+
+
+# --- readiness gate: login-status file + launch-behind ---
+#
+# Drive supervisor_main with a fake game process whose window IS
+# found (stubbed xdotool), so the rename / placement / click /
+# status paths run. HUNT_POLL_SECS is 0 in these tests so the 5 s
+# hunt loop runs instantly.
+
+
+class _FakeProcDelayed(_FakeProc):
+    """A game process that stays alive for `polls_before_exit`
+    poll() calls, then reports `rc`."""
+
+    def __init__(self, pid=123456, rc=1, polls_before_exit=0):
+        super().__init__(pid=pid, rc=rc)
+        self._polls = 0
+        self._polls_before_exit = polls_before_exit
+
+    def poll(self):
+        self._polls += 1
+        if self._polls <= self._polls_before_exit:
+            return None
+        return self._rc
+
+
+class _FakeWatcher:
+    """Stand-in for PlacementDriftWatcher: records construction and
+    polls, always stays watching."""
+
+    instances = []
+
+    def __init__(self, wid, target, **kwargs):
+        self.wid = wid
+        self.target = dict(target)
+        self.polls = 0
+        _FakeWatcher.instances.append(self)
+
+    def poll(self, now=None):
+        self.polls += 1
+        return "watching"
+
+
+def _click_stub(behavior):
+    """Fake maybe_click_login. `behavior` is "clicked" (mark done),
+    "gave-up" (mark done + gave up), "attempt-only" (record the
+    attempt, resolve nothing), or "none" (do nothing). Records calls
+    on the function object."""
+    calls = []
+
+    def fake(state, wid, name, now, log=print, spacing_dir=None):
+        calls.append((wid, name))
+        if behavior == "clicked":
+            state.mark_clicked()
+        elif behavior == "gave-up":
+            state.gave_up = True
+            state.done = True
+        elif behavior == "attempt-only":
+            state.note_attempt(now)
+
+    fake.calls = calls
+    return fake
+
+
+def _run_supervisor_with_window(monkeypatch, tmp_path, name="alt1",
+                                auto_click=True, click_behavior="clicked",
+                                polls_before_exit=2,
+                                placement_applied=True,
+                                setup_raises=False):
+    """Run supervisor_main with a found window. Returns (rc, calls)
+    where calls records run_cmd invocations and maybe_click_login
+    calls; the status file is left in tmp_path for assertion."""
+    _FakeWatcher.instances.clear()
+    run_calls = []
+    popen_calls = []
+
+    def _fake_popen(cmd, **kwargs):
+        popen_calls.append(cmd)
+        return _FakeProcDelayed(polls_before_exit=polls_before_exit)
+
+    def _fake_check_output(cmd, **kwargs):
+        # Any xdotool search finds window 12345; its pid is the
+        # fake game pid, so the ancestry check reaches the target
+        # immediately. /proc reads for that pid fail (no such pid),
+        # which the supervisor treats as "accept the window".
+        if cmd[1] == "search":
+            return "12345\n"
+        if cmd[1] == "getwindowpid":
+            return "123456\n"
+        raise AssertionError(f"unexpected xdotool call: {cmd}")
+
+    class _Launcher(_FakeLauncher):
+        def __init__(self, config):
+            super().__init__(config)
+            self.auto_click_login = auto_click
+
+        def setup_account(self, n):
+            if setup_raises:
+                raise Exception("overlay mount failed")
+
+    click_stub = _click_stub(click_behavior)
+
+    monkeypatch.setattr(sup, "GW2Launcher",
+                        lambda config: _Launcher(config))
+    monkeypatch.setattr(sup, "HUNT_POLL_SECS", 0)
+    monkeypatch.setattr(sup, "popen_cmd", _fake_popen)
+    monkeypatch.setattr(sup, "run_cmd",
+                        lambda *args, **kwargs: run_calls.append(args))
+    monkeypatch.setattr(sup, "check_output_cmd", _fake_check_output)
+    monkeypatch.setattr(sup, "maybe_click_login", click_stub)
+    monkeypatch.setattr(sup, "apply_stored_placement",
+                        lambda n, wid=None: placement_applied)
+    monkeypatch.setattr(sup, "load_settings",
+                        lambda: {"window_placements": {
+                            name: {"x": 0, "y": 0, "width": 1120,
+                                   "height": 976}}})
+    monkeypatch.setattr(sup, "PlacementDriftWatcher", _FakeWatcher)
+    rc = supervisor_main(name, _supervisor_config(tmp_path))
+    return rc, {"run": run_calls, "click": click_stub.calls,
+                "popen": popen_calls}
+
+
+def _renames(calls):
+    """set_window (rename) invocations among the recorded run_cmd calls."""
+    return [c for c in calls["run"]
+            if c and c[0][1:3] == ["set_window", "--name"]]
+
+
+def _status(tmp_path, name="alt1"):
+    return (tmp_path / f"{name}.login-status").read_text().strip()
+
+
+def test_supervisor_status_clicked(tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(monkeypatch, tmp_path)
+    assert rc == 1  # the fake game exits nonzero on both attempts
+    assert _status(tmp_path) == "clicked"
+    # Exactly one rename + click per attempt (two attempts): the
+    # status is written once and never overwritten by the second
+    # attempt's exit.
+    assert len(_renames(calls)) == 2
+    assert len(calls["click"]) == 2
+
+
+def test_supervisor_status_gave_up(tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, click_behavior="gave-up")
+    assert rc == 1
+    assert _status(tmp_path) == "gave-up"
+
+
+def test_supervisor_status_disabled_when_feature_off(
+        tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, auto_click=False)
+    assert rc == 1
+    assert _status(tmp_path) == "disabled"
+    # The feature is off, so maybe_click_login is never called — but
+    # the window is still prepared on sighting, as before.
+    assert calls["click"] == []
+    assert len(_renames(calls)) == 2
+
+
+def test_supervisor_status_window_never_found(tmp_path, monkeypatch):
+    # The existing no-window harness: xdotool never finds a window
+    # and the game exits immediately on both attempts.
+    rc, _ = _run_supervisor(monkeypatch, tmp_path)
+    assert rc == 1
+    assert _status(tmp_path) == "window-never-found"
+
+
+def test_supervisor_status_exited_when_game_dies_unresolved(
+        tmp_path, monkeypatch):
+    # The window is found but the click never resolves (the stub
+    # does nothing): the game exiting releases the gate as "exited".
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, click_behavior="none")
+    assert rc == 1
+    assert _status(tmp_path) == "exited"
+
+
+def test_supervisor_status_error_on_setup_failure(
+        tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, setup_raises=True)
+    assert rc == 1
+    assert _status(tmp_path) == "error"
+    assert (tmp_path / "alt1.err").exists()
+
+
+def test_supervisor_launch_behind_no_retouch_while_not_due(
+        tmp_path, monkeypatch):
+    # The click stub records the attempt but resolves nothing, so the
+    # next hunt iteration finds the window with the click NOT due
+    # (retry interval): the supervisor must neither re-prepare the
+    # window nor re-click until the interval elapses. Two attempts x
+    # one prepare + one click each — not one per hunt iteration.
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, click_behavior="attempt-only")
+    assert rc == 1
+    assert _status(tmp_path) == "exited"
+    assert len(_renames(calls)) == 2
+    assert len(calls["click"]) == 2
+
+
+def test_supervisor_drift_watcher_started_when_placed(
+        tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(monkeypatch, tmp_path)
+    assert rc == 1
+    assert len(_FakeWatcher.instances) == 2  # one per attempt
+    assert all(w.wid == "12345" for w in _FakeWatcher.instances)
+    assert all(w.polls >= 1 for w in _FakeWatcher.instances)
+
+
+def test_supervisor_no_drift_watcher_without_placement(
+        tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, placement_applied=False)
+    assert rc == 1
+    assert _FakeWatcher.instances == []
+    assert _status(tmp_path) == "clicked"

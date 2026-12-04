@@ -6,8 +6,18 @@ import threading
 import time
 
 from .events import log_event
+from .login_status import clear_login_status, read_login_status
 from .proc import popen_cmd
 from .safety import is_mounted, pid_file_is_live, validate_account_name
+
+
+# Readiness gate (see login_status.py): after starting a supervisor,
+# the worker waits for that account's login phase to resolve before
+# starting the next launch — Gw2Launcher's strictly sequential
+# discipline, ported. A login that never resolves must not wedge the
+# queue: the gate is released after this long, and a supervisor
+# process exiting releases it immediately.
+LOGIN_GATE_TIMEOUT_SECS = 90
 
 
 _LAUNCH_QUEUE = []
@@ -74,8 +84,12 @@ def stop_launch_queue():
         log_event(f"Queue stopped: cancelled {n} pending launch(es)")
     return n
 
-def enqueue_launches(names, delay, max_clients):
-    """Append names to the launch queue and start the worker if needed."""
+def enqueue_launches(names, delay, max_clients, runtime_dir=None):
+    """Append names to the launch queue and start the worker if needed.
+    `runtime_dir` is where the supervisors write their login-status
+    files; the worker needs it for the readiness gate (None disables
+    the gate and the worker falls back to slot-availability starts).
+    """
     global _LAUNCH_WORKER_ALIVE
     added = []
     skipped = []
@@ -97,10 +111,17 @@ def enqueue_launches(names, delay, max_clients):
             _LAUNCH_WORKER_ALIVE = True
             start_worker = True
     if start_worker:
-        threading.Thread(target=_launch_queue_worker, args=(delay, max_clients), daemon=True).start()
+        threading.Thread(target=_launch_queue_worker,
+                         args=(delay, max_clients, runtime_dir),
+                         daemon=True).start()
 
-def _launch_queue_worker(delay, max_clients):
+def _launch_queue_worker(delay, max_clients, runtime_dir=None,
+                         gate_timeout_secs=LOGIN_GATE_TIMEOUT_SECS):
     global _LAUNCH_WORKER_ALIVE
+    # The most recently started supervisor, whose login phase gates
+    # the next start: (name, proc, deadline_mono). None when no start
+    # is gated (first launch, or the gate already resolved).
+    pending_gate = None
     try:
         while True:
             with _LAUNCH_LOCK:
@@ -109,13 +130,38 @@ def _launch_queue_worker(delay, max_clients):
                     _LAUNCH_WORKER_ALIVE = False
                     log_event("Launch queue drained")
                     return
-                if _LAUNCH_QUEUE and len(_LAUNCH_RUNNING) < max_clients:
+                # Resolve the pending login gate before starting
+                # anything new. The gate releases when the
+                # supervisor writes its login status, when the
+                # supervisor process exits, or on timeout — never by
+                # waiting forever (Gw2Launcher's indefinite waits
+                # are the bug, not the feature).
+                if pending_gate is not None and runtime_dir is not None:
+                    gate_name, gate_proc, gate_deadline = pending_gate
+                    status = read_login_status(runtime_dir, gate_name)
+                    if status is not None:
+                        log_event(f"{gate_name}: login phase resolved "
+                                  f"({status}); starting next launch")
+                        pending_gate = None
+                    elif gate_proc.poll() is not None:
+                        log_event(f"{gate_name}: supervisor exited before "
+                                  "login resolved; releasing gate")
+                        pending_gate = None
+                    elif time.monotonic() >= gate_deadline:
+                        log_event(f"{gate_name}: login gate timed out "
+                                  f"after {gate_timeout_secs}s; proceeding")
+                        pending_gate = None
+                if pending_gate is None and _LAUNCH_QUEUE and len(_LAUNCH_RUNNING) < max_clients:
                     name = _LAUNCH_QUEUE.pop(0)
                     start = True
                 else:
                     name = None
                     start = False
             if start:
+                # A stale status file from an earlier run must not
+                # satisfy this run's gate: clear it before spawning.
+                if runtime_dir is not None:
+                    clear_login_status(runtime_dir, name)
                 try:
                     cmd = [sys.executable, "-m", "gw2_alt_gui",
                            "--supervisor", name]
@@ -128,6 +174,9 @@ def _launch_queue_worker(delay, max_clients):
                     _LAUNCH_RUNNING[name] = proc
                     running = len(_LAUNCH_RUNNING)
                 log_event(f"Starting {name} ({running}/{max_clients} running)")
+                if runtime_dir is not None:
+                    pending_gate = (name, proc,
+                                    time.monotonic() + gate_timeout_secs)
                 time.sleep(delay)
             else:
                 time.sleep(0.5)
