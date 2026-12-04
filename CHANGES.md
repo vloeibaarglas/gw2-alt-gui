@@ -15,7 +15,7 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
-## Click without activating: straight-line auto-click sequence
+## d5a1e97 — Click without activating: straight-line auto-click sequence (2026-12-03)
 
 The auto-click is now a straight-line sequence, run by a
 `LoginSequence` stepped by the supervisor's hunt loop — no
