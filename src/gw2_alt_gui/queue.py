@@ -6,7 +6,10 @@ import threading
 import time
 
 from .events import log_event
-from .login_status import clear_login_status, read_login_status
+from .login_status import (
+    clear_login_status,
+    read_login_status_detail,
+)
 from .proc import popen_cmd
 from .safety import is_mounted, pid_file_is_live, validate_account_name
 
@@ -84,11 +87,14 @@ def stop_launch_queue():
         log_event(f"Queue stopped: cancelled {n} pending launch(es)")
     return n
 
-def enqueue_launches(names, delay, max_clients, runtime_dir=None):
+def enqueue_launches(names, delay, max_clients, runtime_dir=None,
+                     gate_timeout_secs=None):
     """Append names to the launch queue and start the worker if needed.
     `runtime_dir` is where the supervisors write their login-status
     files; the worker needs it for the readiness gate (None disables
     the gate and the worker falls back to slot-availability starts).
+    `gate_timeout_secs` is the configured GW2_LOGIN_GATE_TIMEOUT_SECS
+    (None takes LOGIN_GATE_TIMEOUT_SECS).
     """
     global _LAUNCH_WORKER_ALIVE
     added = []
@@ -111,8 +117,11 @@ def enqueue_launches(names, delay, max_clients, runtime_dir=None):
             _LAUNCH_WORKER_ALIVE = True
             start_worker = True
     if start_worker:
+        if gate_timeout_secs is None:
+            gate_timeout_secs = LOGIN_GATE_TIMEOUT_SECS
         threading.Thread(target=_launch_queue_worker,
-                         args=(delay, max_clients, runtime_dir),
+                         args=(delay, max_clients, runtime_dir,
+                               gate_timeout_secs),
                          daemon=True).start()
 
 def _launch_queue_worker(delay, max_clients, runtime_dir=None,
@@ -138,14 +147,22 @@ def _launch_queue_worker(delay, max_clients, runtime_dir=None,
                 # are the bug, not the feature).
                 if pending_gate is not None and runtime_dir is not None:
                     gate_name, gate_proc, gate_deadline = pending_gate
-                    status = read_login_status(runtime_dir, gate_name)
+                    status, reason = read_login_status_detail(
+                        runtime_dir, gate_name)
                     if status is not None:
+                        # The reason is why it resolved — a give-up
+                        # names its cause, an exit names its code —
+                        # so the GUI log says more than the outcome.
+                        detail = (f"{status}: {reason}"
+                                  if reason else status)
                         log_event(f"{gate_name}: login phase resolved "
-                                  f"({status}); starting next launch")
+                                  f"({detail}); starting next launch")
                         pending_gate = None
                     elif gate_proc.poll() is not None:
-                        log_event(f"{gate_name}: supervisor exited before "
-                                  "login resolved; releasing gate")
+                        rc = gate_proc.poll()
+                        log_event(f"{gate_name}: supervisor exited "
+                                  "before login resolved "
+                                  f"(rc={rc}); releasing gate")
                         pending_gate = None
                     elif time.monotonic() >= gate_deadline:
                         log_event(f"{gate_name}: login gate timed out "

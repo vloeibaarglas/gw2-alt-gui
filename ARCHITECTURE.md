@@ -118,7 +118,11 @@ commented-out lines replaced, missing lines appended).
 
 `GW2Launcher` (launcher.py) turns the parsed config into attributes
 with the same guards: `max_clients` ≥ 1, `launch_delay` ≥ 0,
-`login_click_retry_secs` ≥ 1 (else 10).
+`login_click_retry_secs` ≥ 1 (else 5), `hunt_poll_secs` ≥ 0.5 (else
+2), `activation_retry_secs` ≥ 1 (else 15), `login_gate_timeout_secs`
+≥ 1 (else 90), `login_click_spacing_secs` ≥ 0 (else 3), and
+`two_fa_dismiss_delay_secs` in 0-5 (else 1). The 2FA button offset
+parses to an (x, y) fraction tuple or None (unconfigured).
 
 ## Launch flow
 
@@ -130,10 +134,13 @@ worker waits for that account's login phase to resolve before
 starting the next launch: the supervisor writes
 `<runtime>/<name>.login-status` (`clicked` / `gave-up` / `disabled`
 / `exited` / `window-never-found` / `error`) when its login phase
-resolves, and the gate also releases when the supervisor process
-exits or after `LOGIN_GATE_TIMEOUT_SECS` (90 s), so a dead window
-can never wedge the queue — every wait has a timeout (Gw2Launcher's
-indefinite waits are the bug, not the feature). `GW2_MAX_CLIENTS`
+resolves, with an optional second line naming the reason — why a
+launch gave up, or the game exit code — which the worker logs
+("login phase resolved (gave-up: click budget spent, 3 missed
+clicks)"), and the gate also releases when the supervisor process
+exits or after `GW2_LOGIN_GATE_TIMEOUT_SECS` (default 90 s), so a
+dead window can never wedge the queue — every wait has a timeout
+(Gw2Launcher's indefinite waits are the bug, not the feature). `GW2_MAX_CLIENTS`
 still caps concurrently RUNNING games and `GW2_LAUNCH_DELAY` is
 still the minimum gap between starts; the gate is additional.
 A stale status file is cleared before spawning, so a leftover from
@@ -172,7 +179,8 @@ but each one lands instead of fighting the others for foreground.
    `Temp` folder inside that prefix (created in step 2), so the
    ambient `/tmp` never leaks into the game and two clients never
    share temp files.
-4. **Window hunt**, every 5 s for the life of the game (no time cap):
+4. **Window hunt**, every `GW2_HUNT_POLL_SECS` (default 2 s) for the
+   life of the game (no time cap):
    `xdotool search --onlyvisible --name "^Guild Wars 2( -
    <name>)?$"` — the pattern matches the window before and after
    the supervisor renames it (see the retry fix in CHANGES.md). A
@@ -268,10 +276,14 @@ One attempt (`attempt_login_click`) proceeds in order:
 1. **Active first** (`_ensure_active`): skip the request entirely
    when the window is already active; otherwise issue one
    `windowactivate` and poll the active state 3×0.5 s. Requests are
-   rate-limited to once per 30 s across attempts — a refused
-   `windowactivate` makes the desktop mark the window "demands
-   attention" (taskbar flash / attention sound), and re-issuing it
-   re-rings that bell.
+   rate-limited to once per `GW2_ACTIVATION_RETRY_SECS` (default
+   15 s) across attempts — a refused `windowactivate` makes the
+   desktop mark the window "demands attention" (taskbar flash /
+   attention sound), and re-issuing it re-rings that bell. The limit
+   was 30 s and was relaxed at Jerry's word: a refused activation
+   was the "dozens of seconds" wait between the window popping up
+   and the click; the trade-off is a refused request can re-ring
+   the bell at most every 15 s now instead of 30 s.
 2. **Size gate**: the window must be the 1120x976 login window
    (within the 8 px tolerance xdotool geometry has always carried).
    Any other size is not the login window: no click, retry later.
@@ -316,9 +328,9 @@ The state machine (`LoginClickState`, one per launch attempt):
   the user is busy does not burn the deadline. A window that never
   becomes active never expires.
 * **Retry interval**: attempts at most every
-  `GW2_LOGIN_CLICK_RETRY_SECS` (default 10 s), which gates clicks
+  `GW2_LOGIN_CLICK_RETRY_SECS` (default 5 s), which gates clicks
   and "not yet" waits alike. The state takes the configured value
-  from the launcher; missing / unparsable / < 1 s falls back to 10 s.
+  from the launcher; missing / unparsable / < 1 s falls back to 5 s.
 * **Click budget**: a click that leaves the window at the login size
   counts against 3 clicks per launch; when they are spent, or the
   deadline passes, the launch gives up and logs why — the account
@@ -329,16 +341,51 @@ The state machine (`LoginClickState`, one per launch attempt):
 * **Cross-account spacing**: a cheap backstop against ArenaNet's
   per-IP login throttle. The serialized queue already spaces clicks
   by the launch duration; in addition, each supervisor waits until
-  3 s have passed since the last recorded LOG IN click across
-  accounts (shared stamp `<runtime>/.last-login-click`, wall clock)
-  before clicking, and records its own click afterwards. 3 s is a
-  constant, not a config knob, and it is deliberately NOT
+  `GW2_LOGIN_CLICK_SPACING_SECS` (default 3 s) have passed since
+  the last recorded LOG IN click across accounts (shared stamp
+  `<runtime>/.last-login-click`, wall clock) before clicking, and
+  records its own click afterwards. It is deliberately NOT
   `GW2_LOGIN_CLICK_RETRY_SECS` (the per-launch retry interval).
 * **Logging**: every click is logged; "not yet" reasons log only
   when the reason changes, so the per-account log stays terse.
   Supervisor messages — including the auto-click lines — go to the
-  terminal AND are appended to `<name>.log`. They do not appear in
-  the GUI Log window, which only shows events from the GUI process.
+  terminal AND are appended to `<name>.log`, and the GUI's status
+  poll mirrors them into the Event log (see `supervisor_log.py`):
+  it tails each running account's log file from a stored byte
+  offset, matches supervisor lines by prefix ("Auto-click…",
+  "Found game window…", "Skipped window…", "Window placement…",
+  "2FA dismiss…"), and re-reads from 0 when the file shrinks (the
+  supervisor restarts the log per launch attempt), so each line is
+  mirrored exactly once and no game/Proton output ever reaches the
+  GUI log. A give-up carries its reason in the login-status file,
+  so the Event log reads "gave-up: click budget spent, 3 missed
+  clicks" instead of just "gave-up".
+
+**2FA dismiss** (`dismiss_2fa_prompt`, same module): after a
+verified LOG IN click the game shows a two-factor signup prompt
+with a REMIND ME LATER button. When `GW2_DISMISS_2FA_PROMPT` is on
+(default) and the button offset is configured
+(`GW2_2FA_BUTTON_OFFSET_FRAC`, the button centre as "x,y" fractions
+of the 1204x584 reference capture it was measured from: 0.212,0.591,
+i.e. (255, 345) px in that capture), the supervisor waits
+`GW2_2FA_DISMISS_DELAY_SECS` (default 1 s) and takes one click at
+the anchored point (`two_fa_click_point`: window origin + offset,
+scaled by live height / 584 on both axes — never a width fraction
+of the live window, because the capture's right edge is unclear
+from transparency and the button is anchored to the left side),
+with the same activation step, fresh geometry, stacking check, and
+pointer save/restore as the login click. No login-size gate (the
+post-login window is the game window at character select), no
+verification, no retry. The delay is short on purpose: the prompt
+is part of the READY screen, whose auto-play fires ~5 s after the
+screen appears — and the verified LOG IN click IS that screen
+appearing — so the wait must stay inside that window (range 0-5 s).
+The "clicked" status is written BEFORE the dismiss runs, so it
+never holds the queue gate, and it runs at most once per launch
+attempt. An empty offset still disables the dismiss — the
+supervisor logs "2FA dismiss disabled: button offset not
+configured" once per launch and clicks nothing, because a guessed
+position could land on a character slot.
 
 ## Single instance
 
@@ -364,7 +411,10 @@ the tree, and a summary label above it plus a footer label below.
 The account list shows Account Name, Status, and Last Launched
 (relative time; absolute time in the tooltip). Columns are
 auto-sized with a padding buffer; the splitter handle is 12 px
-with opaque resize.
+with opaque resize. The 2 s status poll (`poll_status`) also tails
+each running account's `<name>.log` and mirrors the supervisor's
+lines into the Event log (see the auto-click logging note above),
+so a launch's click attempts are visible in the GUI.
 
 Menus: **Accounts** (Add account… · Rename… · Delete… · separator ·
 Select all · Select running · Clear selection), **Layout** (Save
@@ -393,8 +443,10 @@ restart.
 
 `events.py`: the event log is an in-memory, thread-safe list of
 timestamped lines, shown in the Log window; it clears when the
-launcher closes. Supervisor messages never appear there (see the
-auto-click logging note above).
+launcher closes. The GUI's status poll also mirrors supervisor
+lines into it from each running account's log file (see the
+auto-click logging note above), so it is no longer GUI-process
+events only.
 
 ## Safety
 

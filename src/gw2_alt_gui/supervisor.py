@@ -13,10 +13,13 @@ from .config import load_settings
 from .constants import DEBUG
 from .launcher import GW2Launcher
 from .login_click import (
+    ACTIVATION_RETRY_MIN_SECS,
     LOGIN_CLICK_MIN_INTERVAL_SECS,
+    LOGIN_CLICK_SPACING_SECS,
     LOGIN_CLICK_TIMEOUT_SECS,
     LoginClickState,
     auto_click_config,
+    dismiss_2fa_prompt,
     maybe_click_login,
 )
 from .login_status import (
@@ -33,8 +36,12 @@ from .safety import validate_account_name
 from .tracking import record_last_launched
 
 # Seconds between hunt-loop iterations. A module constant (not a
-# local) so tests can drive the loop without waiting 5 s per pass.
-HUNT_POLL_SECS = 5
+# local) so tests can drive the loop without waiting per pass.
+# Default for GW2_HUNT_POLL_SECS (config.sh / Settings): the
+# supervisor reads the configured value off the launcher and falls
+# back to this. Relaxed from 5 s: a window that pops up is noticed
+# up to 3 s sooner, and the poll is one cheap xdotool search.
+HUNT_POLL_SECS = 2
 
 
 class _SupervisorShutdown(Exception):
@@ -99,7 +106,7 @@ def _window_search_pattern(name):
 
     The hunt loop renames the window it finds to
     "Guild Wars 2 - <name>" on first sighting, then keeps hunting
-    every 5 s until the click is done or given up — so a retry needs
+    every GW2_HUNT_POLL_SECS until the click is done or given up — so a retry needs
     to find the RENAMED window again. The old exact pattern
     "^Guild Wars 2$" never matched after the rename, which silently
     killed every retry: the click state said "retrying (click 1 of
@@ -143,6 +150,35 @@ def _prepare_window(launcher, name, win_id, sup_log):
         record_last_launched(launcher.runtime_dir, name)
 
     return apply_stored_placement(name, win_id)
+
+
+def _maybe_dismiss_2fa(launcher, win_id, name, state, log):
+    """One 2FA signup-prompt dismiss after a verified LOG IN click.
+    Runs at most once per launch attempt (the caller guards it) and
+    never holds the queue gate — the caller writes the "clicked"
+    status before calling this.
+
+    Gating, in order: the feature must be on (GW2_DISMISS_2FA_PROMPT)
+    and the button offset must be configured
+    (GW2_2FA_BUTTON_OFFSET_FRAC); an unconfigured offset logs once
+    and nothing is clicked — a guessed position could land on a
+    character slot. Then wait GW2_2FA_DISMISS_DELAY_SECS for the
+    prompt to appear (a fixed wait: without vision there is nothing
+    to poll for), and take the one dismiss click.
+    """
+    if not getattr(launcher, "dismiss_2fa_prompt", False):
+        return
+    offset = getattr(launcher, "two_fa_button_offset_frac", None)
+    if offset is None:
+        log("2FA dismiss disabled: button offset not configured.")
+        return
+    try:
+        delay = float(getattr(launcher, "two_fa_dismiss_delay_secs", 5))
+    except (TypeError, ValueError):
+        delay = 5
+    if delay > 0:
+        time.sleep(delay)
+    dismiss_2fa_prompt(win_id, offset, name, state, log=log)
 
 
 def supervisor_main(name, config_data):
@@ -214,12 +250,12 @@ def supervisor_main(name, config_data):
     # and gate timeout are the backstops if this write ever fails.
     _status_written = False
 
-    def write_status(outcome):
+    def write_status(outcome, reason=None):
         nonlocal _status_written
         if _status_written:
             return
         _status_written = True
-        write_login_status(launcher.runtime_dir, name, outcome)
+        write_login_status(launcher.runtime_dir, name, outcome, reason)
 
     clear_login_status(launcher.runtime_dir, name)
 
@@ -281,10 +317,11 @@ def supervisor_main(name, config_data):
             # just idles (sleep + proc check) until the game exits.
             target_pid = str(proc.pid)
 
-            sleep_secs = HUNT_POLL_SECS
+            sleep_secs = getattr(launcher, "hunt_poll_secs", HUNT_POLL_SECS)
             window_prepared = False
             window_seen = False
             work_done = False
+            dismiss_done = False
             drift_watcher = None
             logged_skip_patcher = False
             logged_skip_ancestry = False
@@ -381,7 +418,10 @@ def supervisor_main(name, config_data):
                                     now + LOGIN_CLICK_TIMEOUT_SECS,
                                     retry_interval_secs=getattr(
                                         launcher, "login_click_retry_secs",
-                                        LOGIN_CLICK_MIN_INTERVAL_SECS))
+                                        LOGIN_CLICK_MIN_INTERVAL_SECS),
+                                    activation_retry_secs=getattr(
+                                        launcher, "activation_retry_secs",
+                                        ACTIVATION_RETRY_MIN_SECS))
                             else:
                                 # Feature off: nothing to wait for —
                                 # prepare the window now, as before,
@@ -431,7 +471,11 @@ def supervisor_main(name, config_data):
                                 maybe_click_login(
                                     login_click_state, win_id, name, now,
                                     log=sup_log,
-                                    spacing_dir=launcher.runtime_dir)
+                                    spacing_dir=launcher.runtime_dir,
+                                    spacing_secs=getattr(
+                                        launcher,
+                                        "login_click_spacing_secs",
+                                        LOGIN_CLICK_SPACING_SECS))
                             if drift_watcher is not None:
                                 outcome = drift_watcher.poll()
                                 if outcome == "aborted":
@@ -447,11 +491,25 @@ def supervisor_main(name, config_data):
                                 # queue gate so the next account can
                                 # start. "clicked" when the click was
                                 # verified, "gave-up" when the budget
-                                # was spent or the deadline expired.
-                                write_status(
-                                    "gave-up"
-                                    if login_click_state.gave_up
-                                    else "clicked")
+                                # was spent or the deadline expired —
+                                # with the reason, so the GUI log can
+                                # say why instead of just "gave-up".
+                                if login_click_state.gave_up:
+                                    write_status(
+                                        "gave-up",
+                                        login_click_state.give_up_reason)
+                                else:
+                                    # Gate first, dismiss second: the
+                                    # 2FA dismiss (a delay + one click)
+                                    # must not hold the next launch,
+                                    # and it runs at most once per
+                                    # launch attempt.
+                                    write_status("clicked")
+                                    if not dismiss_done:
+                                        dismiss_done = True
+                                        _maybe_dismiss_2fa(
+                                            launcher, win_id, name,
+                                            login_click_state, sup_log)
                                 work_done = True
 
                 except _SupervisorShutdown:
@@ -465,8 +523,19 @@ def supervisor_main(name, config_data):
             # the queue gate (the queue also watches for the exit, so
             # this is belt and braces). write_status is exactly-once,
             # so a resolution written earlier in the loop is kept.
-            write_status("window-never-found" if not window_seen
-                         else "exited")
+            # The exit code goes in as the reason, so the GUI log can
+            # tell a crash from a clean exit.
+            _rc = proc.poll()
+            if not window_seen:
+                write_status(
+                    "window-never-found",
+                    f"no window seen; game exited (rc={_rc})"
+                    if _rc is not None else "no window seen")
+            else:
+                write_status(
+                    "exited",
+                    f"game exited (rc={_rc})"
+                    if _rc is not None else "game exited")
 
             # Wait for Wine to finish
             rc = proc.wait()
@@ -504,7 +573,7 @@ def supervisor_main(name, config_data):
             return last_rc
     except _SupervisorShutdown as e:
         print(f"Supervisor for {name} shutting down: {e}")
-        write_status("exited")
+        write_status("exited", "supervisor shut down")
         return 0
     except Exception as e:
         # A setup failure after a successful mount must unmount before
@@ -513,7 +582,7 @@ def supervisor_main(name, config_data):
             cleanup()
         except Exception:
             pass
-        write_status("error")
+        write_status("error", str(e))
         with open(launcher.runtime_dir / f"{name}.err", "w") as f:
             f.write(str(e))
         return 1

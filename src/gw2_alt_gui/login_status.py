@@ -16,7 +16,13 @@ on login resolution instead of slot availability:
   expired), "disabled" (auto-click off; the window was placed),
   "exited" (the game exited before the click resolved),
   "window-never-found" (the game exited without any window), or
-  "error" (setup failed before the game started).
+  "error" (setup failed before the game started). The file carries
+  an optional second line with the reason — why a launch gave up
+  ("click budget spent, 3 missed clicks", "120s deadline expired")
+  or the game exit code ("game exited (rc=1)") — so the GUI log can
+  say more than just the outcome. The queue reads the outcome from
+  the first line and the reason from the second; a file with only
+  the outcome (the old format) still parses.
 * The queue worker waits for that file before starting the next
   supervisor, with a timeout (LOGIN_GATE_TIMEOUT_SECS) so a dead
   window can never wedge the queue; a supervisor process exiting
@@ -50,33 +56,57 @@ def _status_path(runtime_dir, name):
     return Path(runtime_dir) / f"{name}.login-status"
 
 
-def write_login_status(runtime_dir, name, outcome):
+def write_login_status(runtime_dir, name, outcome, reason=None):
     """Write the login-phase outcome for `name`. Atomic (temp file +
     rename) so the queue never reads a half-written file. Never
     raises on I/O failure — a failed write must not break the launch
     (the queue's process-exit watch and timeout are the backstops);
     an invalid name or outcome raises ValueError, like
-    validate_account_name elsewhere."""
+    validate_account_name elsewhere. `reason` is an optional
+    second line (one line only — newlines are collapsed and the
+    text capped, so a long exception message cannot corrupt the
+    file); it is what the GUI log shows after the outcome."""
     if outcome not in LOGIN_STATUS_OUTCOMES:
         raise ValueError(f"unknown login status outcome: {outcome!r}")
     target = _status_path(runtime_dir, name)  # validates the name
+    text = outcome + "\n"
+    if reason:
+        clean = " ".join(str(reason).split())[:200]
+        if clean:
+            text += clean + "\n"
     try:
         tmp = Path(str(target) + ".tmp")
-        tmp.write_text(outcome + "\n")
+        tmp.write_text(text)
         os.replace(tmp, target)
     except Exception as e:
         print(f"Warning: could not write login status for {name}: {e}")
+
+
+def read_login_status_detail(runtime_dir, name):
+    """(outcome, reason) for `name`, or (None, None) when there is
+    no status yet (or the file is unreadable / its first line holds
+    a value outside the known set — a corrupt file must not satisfy
+    the gate). The reason is the second line, or "" when the file
+    holds only the outcome (the old format)."""
+    try:
+        lines = _status_path(runtime_dir, name).read_text().splitlines()
+    except Exception:
+        return None, None
+    if not lines:
+        return None, None
+    outcome = lines[0].strip()
+    if outcome not in LOGIN_STATUS_OUTCOMES:
+        return None, None
+    reason = lines[1].strip() if len(lines) > 1 else None
+    return outcome, reason or None
 
 
 def read_login_status(runtime_dir, name):
     """The stored login-phase outcome for `name`, or None when there
     is none yet (or the file is unreadable / holds a value outside
     the known set — a corrupt file must not satisfy the gate)."""
-    try:
-        raw = _status_path(runtime_dir, name).read_text().strip()
-    except Exception:
-        return None
-    return raw if raw in LOGIN_STATUS_OUTCOMES else None
+    outcome, _reason = read_login_status_detail(runtime_dir, name)
+    return outcome
 
 
 def clear_login_status(runtime_dir, name):

@@ -64,15 +64,15 @@ def test_launch_delay_default_and_clamp():
 
 
 def test_login_click_retry_secs_from_config():
-    assert GW2Launcher(_config()).login_click_retry_secs == 10
+    assert GW2Launcher(_config()).login_click_retry_secs == 5
     assert GW2Launcher(
         _config(GW2_LOGIN_CLICK_RETRY_SECS=5)).login_click_retry_secs == 5
     assert GW2Launcher(
-        _config(GW2_LOGIN_CLICK_RETRY_SECS="bogus")).login_click_retry_secs == 10
+        _config(GW2_LOGIN_CLICK_RETRY_SECS="bogus")).login_click_retry_secs == 5
     assert GW2Launcher(
-        _config(GW2_LOGIN_CLICK_RETRY_SECS=0)).login_click_retry_secs == 10
+        _config(GW2_LOGIN_CLICK_RETRY_SECS=0)).login_click_retry_secs == 5
     assert GW2Launcher(
-        _config(GW2_LOGIN_CLICK_RETRY_SECS=-3)).login_click_retry_secs == 10
+        _config(GW2_LOGIN_CLICK_RETRY_SECS=-3)).login_click_retry_secs == 5
 
 
 # --- C1: game_env -----------------------------------------------------
@@ -447,3 +447,62 @@ def test_game_env_tmp_without_ambient_tmp(tmp_path, monkeypatch):
     assert env["TMP"].startswith("C:\\users\\")
     assert env["TMP"].endswith("\\Temp")
     assert env["TEMP"] == env["TMP"]
+
+
+# --- configurable timings (click-logging-timing-2fa) ---
+
+def test_timing_attrs_defaults():
+    launcher = GW2Launcher(_config())
+    assert launcher.hunt_poll_secs == 2
+    assert launcher.activation_retry_secs == 15
+    assert launcher.login_gate_timeout_secs == 90
+    assert launcher.login_click_spacing_secs == 3.0
+    assert launcher.two_fa_dismiss_delay_secs == 1
+    assert launcher.two_fa_button_offset_frac == (0.212, 0.591)
+    assert launcher.dismiss_2fa_prompt is True
+
+
+def test_timing_attrs_from_config():
+    launcher = GW2Launcher(_config(
+        GW2_HUNT_POLL_SECS=1.5,
+        GW2_ACTIVATION_RETRY_SECS=20,
+        GW2_LOGIN_GATE_TIMEOUT_SECS=120,
+        GW2_LOGIN_CLICK_SPACING_SECS=1.5,
+        GW2_2FA_DISMISS_DELAY_SECS=2,
+        GW2_2FA_BUTTON_OFFSET_FRAC="0.5,0.75",
+        GW2_DISMISS_2FA_PROMPT="0",
+    ))
+    assert launcher.hunt_poll_secs == 1.5
+    assert launcher.activation_retry_secs == 20
+    assert launcher.login_gate_timeout_secs == 120
+    assert launcher.login_click_spacing_secs == 1.5
+    assert launcher.two_fa_dismiss_delay_secs == 2
+    assert launcher.two_fa_button_offset_frac == (0.5, 0.75)
+    assert launcher.dismiss_2fa_prompt is False
+
+
+def test_timing_attrs_fallbacks():
+    launcher = GW2Launcher(_config(
+        GW2_HUNT_POLL_SECS="bogus",
+        GW2_ACTIVATION_RETRY_SECS=0,
+        GW2_LOGIN_GATE_TIMEOUT_SECS=-3,
+        GW2_LOGIN_CLICK_SPACING_SECS=-1,
+        GW2_2FA_DISMISS_DELAY_SECS="bogus",
+        GW2_2FA_BUTTON_OFFSET_FRAC="not-a-pair",
+    ))
+    assert launcher.hunt_poll_secs == 2
+    assert launcher.activation_retry_secs == 15
+    assert launcher.login_gate_timeout_secs == 90
+    assert launcher.login_click_spacing_secs == 3.0
+    assert launcher.two_fa_dismiss_delay_secs == 1
+    assert launcher.two_fa_button_offset_frac is None
+
+
+def test_2fa_delay_range_clamped():
+    # Above the 5 s auto-play window falls back to 1 s; 0 is valid.
+    assert GW2Launcher(
+        _config(GW2_2FA_DISMISS_DELAY_SECS=8)).two_fa_dismiss_delay_secs == 1
+    assert GW2Launcher(
+        _config(GW2_2FA_DISMISS_DELAY_SECS=0)).two_fa_dismiss_delay_secs == 0
+    assert GW2Launcher(
+        _config(GW2_2FA_DISMISS_DELAY_SECS=-1)).two_fa_dismiss_delay_secs == 1

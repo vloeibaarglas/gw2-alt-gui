@@ -97,9 +97,9 @@ def test_login_click_state_activation_cooldown():
     state = LoginClickState(deadline_mono=1000.0)
     assert state.can_activate(100.0)
     state.note_activate(100.0)
-    assert not state.can_activate(115.0)
-    assert not state.can_activate(129.0)
-    assert state.can_activate(130.0)
+    assert not state.can_activate(110.0)
+    assert not state.can_activate(114.0)
+    assert state.can_activate(115.0)
 
 
 def test_login_click_state_click_budget():
@@ -116,18 +116,18 @@ def test_login_click_state_min_interval():
     state = LoginClickState(deadline_mono=1000.0)
     assert state.should_attempt(100.0)
     state.note_attempt(100.0)
-    assert not state.should_attempt(105.0)
-    assert state.should_attempt(116.0)
+    assert not state.should_attempt(104.0)
+    assert state.should_attempt(105.0)
 
 
 def test_login_click_state_retry_interval_default():
-    # The default interval is 10 s (GW2_LOGIN_CLICK_RETRY_SECS).
+    # The default interval is 5 s (GW2_LOGIN_CLICK_RETRY_SECS).
     state = LoginClickState(deadline_mono=1000.0)
-    assert state.retry_interval_secs == 10
+    assert state.retry_interval_secs == 5
     assert state.should_attempt(100.0)
     state.note_attempt(100.0)
-    assert not state.should_attempt(109.0)
-    assert state.should_attempt(110.0)
+    assert not state.should_attempt(104.0)
+    assert state.should_attempt(105.0)
 
 
 def test_login_click_state_retry_interval_custom():
@@ -141,11 +141,11 @@ def test_login_click_state_retry_interval_custom():
 
 def test_login_click_state_retry_interval_invalid_falls_back():
     # Missing, unparsable, zero, and negative intervals all fall back
-    # to the 10 s default — never a tight spin, never no retry.
+    # to the 5 s default — never a tight spin, never no retry.
     for bad in (None, "bogus", 0, -5):
         state = LoginClickState(deadline_mono=1000.0,
                                 retry_interval_secs=bad)
-        assert state.retry_interval_secs == 10
+        assert state.retry_interval_secs == 5
 
 
 # --- config gate ---
@@ -483,7 +483,8 @@ def test_no_template_machinery_left_in_module():
     params = list(inspect.signature(attempt_login_click).parameters)
     assert params == ["wid", "state"]
     params = list(inspect.signature(maybe_click_login).parameters)
-    assert params == ["state", "wid", "name", "now", "log", "spacing_dir"]
+    assert params == ["state", "wid", "name", "now", "log", "spacing_dir",
+                      "spacing_secs"]
 
 
 # --- maybe_click_login: retries, deadline, give-up ---
@@ -498,6 +499,7 @@ def test_maybe_click_login_gives_up(monkeypatch):
     maybe_click_login(state, "12345", "alt", 1000.0, log=logged.append)
     assert state.done
     assert state.gave_up
+    assert state.give_up_reason == "120s deadline expired"
     assert any("gave up" in line for line in logged)
     # Second call is a no-op.
     maybe_click_login(state, "12345", "alt", 1001.0, log=logged.append)
@@ -685,7 +687,7 @@ def test_maybe_click_login_waits_spacing_before_clicking(
     waited = []
     record_login_click(tmp_path, now=1000.0)
 
-    def fake_wait(runtime_dir, now=None, sleep=None):
+    def fake_wait(runtime_dir, now=None, sleep=None, spacing_secs=None):
         waited.append(runtime_dir)
 
     def fake_attempt(wid, state=None):
@@ -697,3 +699,205 @@ def test_maybe_click_login_waits_spacing_before_clicking(
     maybe_click_login(state, "12345", "alt", 1000.0, log=lambda line: None,
                       spacing_dir=tmp_path)
     assert waited == [tmp_path]
+
+
+# --- configurable timings: activation retry, give-up reasons ---
+
+def test_login_click_state_activation_retry_configurable():
+    state = LoginClickState(deadline_mono=1000.0, activation_retry_secs=60)
+    assert state.activation_retry_secs == 60
+    state.note_activate(100.0)
+    assert not state.can_activate(150.0)
+    assert state.can_activate(160.0)
+
+
+def test_login_click_state_activation_retry_invalid_falls_back():
+    # Missing, unparsable, zero, and negative values all fall back to
+    # the 15 s default — a refused activation must not re-ring the
+    # desktop attention bell on every attempt.
+    for bad in (None, "bogus", 0, -5):
+        state = LoginClickState(deadline_mono=1000.0,
+                                activation_retry_secs=bad)
+        assert state.activation_retry_secs == 15
+
+
+def test_timing_constants_are_the_relaxed_defaults():
+    from gw2_alt_gui.login_click import (
+        ACTIVATION_RETRY_MIN_SECS,
+        LOGIN_CLICK_MIN_INTERVAL_SECS,
+        LOGIN_CLICK_SPACING_SECS,
+    )
+
+    assert ACTIVATION_RETRY_MIN_SECS == 15  # was 30
+    assert LOGIN_CLICK_MIN_INTERVAL_SECS == 5  # was 10
+    assert LOGIN_CLICK_SPACING_SECS == 3.0
+
+
+def test_maybe_click_login_give_up_reason_deadline():
+    state = LoginClickState(deadline_mono=1000.0)
+    state.note_activated(880.0)
+    logged = []
+    maybe_click_login(state, "12345", "alt", 1000.0, log=logged.append)
+    assert state.done and state.gave_up
+    assert state.give_up_reason == "120s deadline expired"
+
+
+def test_maybe_click_login_give_up_reason_budget(monkeypatch):
+    def fake_attempt(wid, state=None):
+        return True, False, "still the 1120x976 login window"
+
+    monkeypatch.setattr(lc, "attempt_login_click", fake_attempt)
+    state = LoginClickState(deadline_mono=10000.0)
+    logged = []
+    for i in range(MAX_CLICKS_PER_LAUNCH):
+        maybe_click_login(state, "12345", "alt", 1000.0 + i * 5.0,
+                          log=logged.append)
+    assert state.done and state.gave_up
+    assert state.give_up_reason == "click budget spent, 3 missed clicks"
+
+
+def test_maybe_click_login_spacing_secs_param(tmp_path, monkeypatch):
+    # A custom spacing reaches wait_login_click_spacing (the
+    # supervisor passes GW2_LOGIN_CLICK_SPACING_SECS through).
+    waited = []
+
+    def fake_wait(runtime_dir, now=None, sleep=None, spacing_secs=None):
+        waited.append(spacing_secs)
+
+    def fake_attempt(wid, state=None):
+        return False, False, "game window did not become active"
+
+    monkeypatch.setattr(lc, "wait_login_click_spacing", fake_wait)
+    monkeypatch.setattr(lc, "attempt_login_click", fake_attempt)
+    state = LoginClickState(deadline_mono=10000.0)
+    maybe_click_login(state, "12345", "alt", 1000.0, log=lambda l: None,
+                      spacing_dir=tmp_path, spacing_secs=7.5)
+    assert waited == [7.5]
+
+
+def test_click_spacing_custom_value(tmp_path):
+    slept = []
+    record_login_click(tmp_path, now=1000.0)
+    wait_login_click_spacing(tmp_path, now=1001.0, sleep=slept.append,
+                             spacing_secs=10.0)
+    assert len(slept) == 1
+    assert abs(slept[0] - 9.0) < 1e-9
+
+
+# --- 2FA dismiss: one click at origin + measured offset ---
+
+from gw2_alt_gui.login_click import dismiss_2fa_prompt
+
+
+def _stub_2fa_world(monkeypatch, geometry=None, coverer=None,
+                    xdotool=True):
+    """Stub the X11 helpers dismiss_2fa_prompt needs."""
+    run_calls = []
+    monkeypatch.setattr(lc, "run_cmd",
+                        lambda cmd, **kw: run_calls.append(list(cmd)) or
+                        types.SimpleNamespace(returncode=0))
+    monkeypatch.setattr(lc, "get_mouse_location", lambda: (0, 0))
+    monkeypatch.setattr(lc, "_ensure_active", lambda wid, state=None:
+                        (True, ""))
+    monkeypatch.setattr(lc, "_window_geometry",
+                        lambda wid: geometry)
+    monkeypatch.setattr(lc, "_find_coverer", lambda wid, x, y: coverer)
+    monkeypatch.setattr(lc.shutil, "which",
+                        lambda name: "/usr/bin/xdotool" if xdotool else None)
+    return run_calls
+
+
+def test_dismiss_2fa_clicks_at_origin_plus_offset(monkeypatch):
+    # The offset is anchored to the window's top-left corner and
+    # scaled by height only (scale 1080/584 here), never a width
+    # fraction of the live window: x = 100 + 0.5*1204*1080/584.
+    run_calls = _stub_2fa_world(
+        monkeypatch, geometry={"x": 100, "y": 50, "width": 1920,
+                               "height": 1080})
+    logged = []
+    assert dismiss_2fa_prompt("12345", (0.5, 0.5), "alt", log=logged.append)
+    assert ["xdotool", "mousemove", "--sync", "1213", "590"] in run_calls
+    assert ["xdotool", "click", "1"] in run_calls
+    # The pointer is restored afterwards.
+    assert ["xdotool", "mousemove", "0", "0"] in run_calls
+    assert any("2FA dismiss clicked for alt: clicked at (1213, 590)"
+               in line for line in logged)
+
+
+def test_dismiss_2fa_no_offset_never_clicks(monkeypatch):
+    run_calls = _stub_2fa_world(
+        monkeypatch, geometry={"x": 100, "y": 50, "width": 1920,
+                               "height": 1080})
+    logged = []
+    assert not dismiss_2fa_prompt("12345", None, "alt", log=logged.append)
+    assert run_calls == []
+    assert logged == []
+
+
+def test_dismiss_2fa_covered_button_skips(monkeypatch):
+    run_calls = _stub_2fa_world(
+        monkeypatch, geometry={"x": 100, "y": 50, "width": 1920,
+                               "height": 1080},
+        coverer=(777, "Firefox"))
+    logged = []
+    assert not dismiss_2fa_prompt("12345", (0.5, 0.5), "alt",
+                                  log=logged.append)
+    assert not any(c[:2] == ["xdotool", "click"] for c in run_calls)
+    assert any("covered by" in line for line in logged)
+
+
+def test_dismiss_2fa_no_geometry_skips(monkeypatch):
+    run_calls = _stub_2fa_world(monkeypatch, geometry=None)
+    logged = []
+    assert not dismiss_2fa_prompt("12345", (0.5, 0.5), "alt",
+                                  log=logged.append)
+    assert not any(c[:2] == ["xdotool", "click"] for c in run_calls)
+    assert any("could not read window geometry" in line for line in logged)
+
+
+def test_dismiss_2fa_no_xdotool_skips(monkeypatch):
+    run_calls = _stub_2fa_world(
+        monkeypatch, geometry={"x": 100, "y": 50, "width": 1920,
+                               "height": 1080}, xdotool=False)
+    logged = []
+    assert not dismiss_2fa_prompt("12345", (0.5, 0.5), "alt",
+                                  log=logged.append)
+    assert run_calls == []
+    assert any("xdotool is missing" in line for line in logged)
+
+
+# --- 2FA click point: measured offset + height-scaling anchor rule ---
+
+from gw2_alt_gui.login_click import (
+    TWO_FA_BUTTON_OFFSET_FRAC,
+    TWO_FA_REFERENCE_HEIGHT,
+    TWO_FA_REFERENCE_WIDTH,
+    two_fa_click_point,
+)
+
+
+def test_two_fa_measured_offset_reproduces_the_capture():
+    # The reference capture is 1204x584; the REMIND ME LATER centre
+    # is (255, 345) px in it.
+    assert TWO_FA_REFERENCE_WIDTH == 1204
+    assert TWO_FA_REFERENCE_HEIGHT == 584
+    assert TWO_FA_BUTTON_OFFSET_FRAC == (0.212, 0.591)
+    assert two_fa_click_point(
+        {"x": 0, "y": 0, "width": 1204, "height": 584},
+        TWO_FA_BUTTON_OFFSET_FRAC) == (255, 345)
+
+
+def test_two_fa_click_point_scales_by_height_only():
+    # At double the reference height the offset doubles on both
+    # axes; at the reference height but a WIDER window the point
+    # does not move — the button is anchored to the left edge, so
+    # the live width never enters the computation.
+    assert two_fa_click_point(
+        {"x": 0, "y": 0, "width": 2408, "height": 1168},
+        TWO_FA_BUTTON_OFFSET_FRAC) == (510, 690)
+    assert two_fa_click_point(
+        {"x": 0, "y": 0, "width": 1920, "height": 584},
+        TWO_FA_BUTTON_OFFSET_FRAC) == (255, 345)
+    assert two_fa_click_point(
+        {"x": 100, "y": 50, "width": 1920, "height": 584},
+        TWO_FA_BUTTON_OFFSET_FRAC) == (355, 395)

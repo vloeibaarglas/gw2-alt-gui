@@ -77,7 +77,14 @@ running launcher without a restart.
 | `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup (takes effect on next restart). |
 | `GW2_THEME` | `"system"` | Colour scheme: "system" follows the desktop, "light" / "dark" force it. |
 | `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button up to 3 clicks per launch. Off by default. |
-| `GW2_LOGIN_CLICK_RETRY_SECS` | `"10"` | Seconds between LOG IN auto-click attempts. |
+| `GW2_LOGIN_CLICK_RETRY_SECS` | `"5"` | Seconds between LOG IN auto-click attempts. |
+| `GW2_HUNT_POLL_SECS` | `"2"` | Seconds between game-window searches while hunting for a window. |
+| `GW2_ACTIVATION_RETRY_SECS` | `"15"` | Seconds between `windowactivate` requests when the game window will not come forward. |
+| `GW2_LOGIN_GATE_TIMEOUT_SECS` | `"90"` | Longest the queue waits for one account's login phase before starting the next launch. |
+| `GW2_LOGIN_CLICK_SPACING_SECS` | `"3"` | Minimum gap between LOG IN clicks across accounts. |
+| `GW2_2FA_DISMISS_DELAY_SECS` | `"1"` | Seconds to wait after a verified LOG IN click before dismissing the two-factor signup prompt. Short on purpose: the prompt sits on the READY screen, whose auto-play fires ~5 s after the screen appears. Range 0-5 s. |
+| `GW2_2FA_BUTTON_OFFSET_FRAC` | `"0.212,0.591"` | REMIND ME LATER button centre as `"x,y"` fractions of the 1204x584 reference capture (measured); anchored to the window's top-left corner and scaled by height only — never a width fraction. Empty = the dismiss is disabled. |
+| `GW2_DISMISS_2FA_PROMPT` | `"1"` | Dismiss the two-factor signup prompt after sign-in (only when auto-click is on and the button offset is set). |
 | `GW2_GRID_SCREEN` | `"0"` | Screen index for Grid Layout (0 = first screen). |
 | `GW2_GRID_AR` | `"16:9"` | Target aspect ratio for Grid Layout, e.g. `16:9`. |
 | `GW2_MEMORY_MAX` | `""` | Per-account RAM cap (`systemd-run` scope), e.g. `8G`. Empty = no limit. |
@@ -185,12 +192,34 @@ geometric — window measurement plus a fixed offset in the fixed-size
 1120x976 login window. No screenshot and no image matching, so there
 is nothing to calibrate and no matching step to fail on a multi-account
 launch. Retries are at most 3 clicks per launch,
-`GW2_LOGIN_CLICK_RETRY_SECS` apart (default 10 s). Supervisor messages
-— including the auto-click lines — go to the terminal AND are appended
-to the per-account log `~/.cache/gw2alts/<account>.log`; they do not
-appear in the GUI Log window, which only shows events from the GUI
-process itself. How it works, in full, is in
+`GW2_LOGIN_CLICK_RETRY_SECS` apart (default 5 s). Supervisor messages
+— including every auto-click attempt — go to the terminal, are appended
+to the per-account log `~/.cache/gw2alts/<account>.log`, and are
+mirrored into the GUI Event log (View → Event log) by the status poll,
+so the log shows the attempts, not just "Starting" and "login phase
+resolved". A give-up names its reason there (click budget spent, or
+the 120 s deadline expired), and a game that exits before its login
+resolves names its exit code. How it works, in full, is in
 [ARCHITECTURE.md](ARCHITECTURE.md#auto-click-log-in).
+
+After a verified LOG IN click, the game shows a two-factor signup
+prompt; with `GW2_DISMISS_2FA_PROMPT="1"` (the default) the
+supervisor waits `GW2_2FA_DISMISS_DELAY_SECS` (default 1 s) and clicks
+its REMIND ME LATER button once, the same way as the LOG IN click
+(real mouse click, fresh geometry, stacking check). The button's
+position is `GW2_2FA_BUTTON_OFFSET_FRAC` — its centre as `"x,y"`
+fractions of the 1204x584 reference capture it was measured from
+(0.212,0.591; the button centre is (255, 345) px in that capture).
+The click is anchored to the window's top-left corner and scaled by
+height only — never a width fraction of the live window — because
+the capture's right edge is unclear (transparency), so a wider live
+window must not push the button right. An empty offset means no
+dismiss, never a guessed click. The delay is short on purpose: the
+prompt sits on the READY screen, whose auto-play fires ~5 s after
+the screen appears — and the verified LOG IN click IS that screen
+appearing — so waiting the full 5 s would miss it. The dismiss runs
+after the "clicked" status is written, so it never holds the next
+launch.
 
 ## Wayland / xdotool
 

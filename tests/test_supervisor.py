@@ -287,7 +287,8 @@ def _click_stub(behavior):
     on the function object."""
     calls = []
 
-    def fake(state, wid, name, now, log=print, spacing_dir=None):
+    def fake(state, wid, name, now, log=print, spacing_dir=None,
+             spacing_secs=None):
         calls.append((wid, name))
         if behavior == "clicked":
             state.mark_clicked()
@@ -366,7 +367,8 @@ def _renames(calls):
 
 
 def _status(tmp_path, name="alt1"):
-    return (tmp_path / f"{name}.login-status").read_text().strip()
+    # The outcome is the first line; a reason may follow on line 2.
+    return (tmp_path / f"{name}.login-status").read_text().splitlines()[0].strip()
 
 
 def test_supervisor_status_clicked(tmp_path, monkeypatch):

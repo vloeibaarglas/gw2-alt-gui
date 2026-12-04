@@ -60,7 +60,7 @@ Safety invariants — a click is never a guess:
   while the user is busy does not burn the deadline). A click that
   leaves the window at the login size is retried, not terminal: at
   most 3 clicks per launch, each from fresh geometry,
-  GW2_LOGIN_CLICK_RETRY_SECS apart (default 10 s).
+  GW2_LOGIN_CLICK_RETRY_SECS apart (default 5 s).
 * Success is verified WITHOUT a screenshot: after the click, the
   window is polled until it leaves the 1120x976 login size (the
   game leaves the fixed-size login window for the game window) or
@@ -76,10 +76,25 @@ Safety invariants — a click is never a guess:
   request on every attempt re-rings that bell. So: skip the request
   entirely when the window is already active, issue it at most once
   per attempt, poll the active state a few times with short sleeps,
-  and rate-limit requests across attempts (30 s). A window that
+  and rate-limit requests across attempts (GW2_ACTIVATION_RETRY_SECS,
+  default 15 s — relaxed from 30 s at Jerry's word, because a refused
+  activation was leaving the click waiting dozens of seconds; the
+  trade-off is a refused request can re-ring the attention bell at
+  most every 15 s now instead of 30 s). A window that
   never becomes active is never clicked into blind.
 * The pointer position is saved before the click and restored after.
 * Everything is behind GW2_AUTO_CLICK_LOGIN (default off).
+
+The 2FA signup prompt ("REMIND ME LATER", see dismiss_2fa_prompt)
+is a second, separate click after a verified LOG IN click: one
+attempt, no retry budget, no login-size gate (the post-login window
+is the game window at character select, not the 1120x976 login
+window), and it never holds the queue gate — the "clicked" status
+is written before it runs. Its button position is a configured
+fraction pair (GW2_2FA_BUTTON_OFFSET_FRAC); until that offset is
+measured from a full-window screenshot it is empty and the dismiss
+is disabled — a guessed position must never click blind on
+character select.
 
 Wayland limit, stated plainly: the stacking check reads X11's
 _NET_CLIENT_LIST_STACKING, which only lists X11 windows. The game
@@ -124,8 +139,10 @@ LOGIN_CLICK_TIMEOUT_SECS = 120
 # Click attempts at most this often inside the timeout window.
 # Default for GW2_LOGIN_CLICK_RETRY_SECS (config.sh / Settings):
 # the supervisor passes the configured value into LoginClickState,
-# and this constant is what the state falls back to.
-LOGIN_CLICK_MIN_INTERVAL_SECS = 10
+# and this constant is what the state falls back to. Relaxed from
+# 10 s: a refused activation was leaving the click waiting dozens
+# of seconds, and the retry interval paces every attempt.
+LOGIN_CLICK_MIN_INTERVAL_SECS = 5
 # A click that leaves the window at the login size is retried, at
 # most this many clicks per launch, each from fresh geometry. (A slow
 # login transition is not a miss: the verification below polls for
@@ -152,7 +169,14 @@ ACTIVATION_POLL_DELAY_SECS = 0.5
 # ... and across attempts, a windowactivate request is issued at most
 # this often, so a window the user keeps foregrounded does not get
 # its attention bell rung on every attempt for the whole launch.
-ACTIVATION_RETRY_MIN_SECS = 30
+# Default for GW2_ACTIVATION_RETRY_SECS (config.sh / Settings):
+# the supervisor passes the configured value into LoginClickState,
+# and this constant is what the state falls back to. Relaxed from
+# 30 s at Jerry's word — a refused activation was the "dozens of
+# seconds" wait between the window popping up and the click; the
+# trade-off is a refused request can re-ring the bell at most
+# every 15 s now instead of 30 s.
+ACTIVATION_RETRY_MIN_SECS = 15
 
 
 def is_login_size(geom):
@@ -176,6 +200,35 @@ def click_point(geom):
                               * geom["height"]))
 
 
+# --- 2FA "REMIND ME LATER" dismiss: measured offset + anchor rule ---
+# Reference capture the button offset was measured from (Jerry's
+# full post-login READY screenshot, 1204x584): the REMIND ME LATER
+# centre is (255, 345) px in it, i.e. fractions (0.212, 0.591) of
+# the capture — "SIGN UP FOR 2FA" (100, 346) and "READY" (802, 512)
+# are the neighbouring landmarks. The window's right edge is unclear
+# in that capture (transparency), so the x fraction is NOT applied
+# to the live window width: the click is anchored to the window's
+# top-left corner and scaled by HEIGHT only (Jerry: "left side
+# should be anchored"). The button sits at a fixed distance from
+# the left edge, so a wider live window must not push it right.
+TWO_FA_REFERENCE_WIDTH = 1204
+TWO_FA_REFERENCE_HEIGHT = 584
+TWO_FA_BUTTON_OFFSET_FRAC = (0.212, 0.591)
+
+
+def two_fa_click_point(geom, offset_frac):
+    """Window geometry -> absolute screen coordinates of the
+    REMIND ME LATER button: window origin + the measured offset,
+    scaled by live height / reference height on BOTH axes (the
+    anchor rule above). At the reference height the offset is an
+    exact pixel offset from the top-left corner."""
+    scale = geom["height"] / TWO_FA_REFERENCE_HEIGHT
+    return (geom["x"] + round(offset_frac[0] * TWO_FA_REFERENCE_WIDTH
+                              * scale),
+            geom["y"] + round(offset_frac[1] * TWO_FA_REFERENCE_HEIGHT
+                              * scale))
+
+
 def _window_geometry(wid):
     """parse_window_geometry() for `wid`, or None when xdotool fails."""
     try:
@@ -193,11 +246,11 @@ def _window_geometry(wid):
 # another account is also clicking — against ArenaNet's per-IP
 # login throttle. A shared timestamp file in the runtime dir records
 # the last click (wall clock, so it is comparable across processes
-# and boots); each supervisor waits until LOGIN_CLICK_SPACING_SECS
-# have passed since it before clicking, then records its own click.
-# Not a config knob: 3 s is a floor, not a tuning target, and it is
-# deliberately NOT GW2_LOGIN_CLICK_RETRY_SECS (that is the per-launch
-# retry interval, a different thing).
+# and boots); each supervisor waits until the spacing has passed
+# since it before clicking, then records its own click.
+# GW2_LOGIN_CLICK_SPACING_SECS (config.sh / Settings, default 3 s);
+# it is deliberately NOT GW2_LOGIN_CLICK_RETRY_SECS (that is the
+# per-launch retry interval, a different thing).
 LOGIN_CLICK_SPACING_SECS = 3.0
 LOGIN_CLICK_STAMP_FILENAME = ".last-login-click"
 
@@ -206,17 +259,21 @@ def _click_stamp_path(runtime_dir):
     return Path(runtime_dir) / LOGIN_CLICK_STAMP_FILENAME
 
 
-def wait_login_click_spacing(runtime_dir, now=None, sleep=None):
-    """Sleep until LOGIN_CLICK_SPACING_SECS have passed since the
-    last recorded cross-account LOG IN click. No-op when there is no
-    stamp yet, the stamp is unreadable, or it lies in the future
-    (stale from a clock change — never sleep on a guess). The sleep
-    is capped at the spacing itself. `sleep` is resolved at call
-    time (not bound as a default) so tests can stub the clock."""
+def wait_login_click_spacing(runtime_dir, now=None, sleep=None,
+                             spacing_secs=None):
+    """Sleep until `spacing_secs` have passed since the last recorded
+    cross-account LOG IN click. No-op when there is no stamp yet,
+    the stamp is unreadable, or it lies in the future (stale from a
+    clock change — never sleep on a guess). The sleep is capped at
+    the spacing itself. `sleep` is resolved at call time (not bound
+    as a default) so tests can stub the clock. `spacing_secs` is the
+    configured GW2_LOGIN_CLICK_SPACING_SECS; None takes the default."""
     if runtime_dir is None:
         return
     if sleep is None:
         sleep = time.sleep
+    if spacing_secs is None:
+        spacing_secs = LOGIN_CLICK_SPACING_SECS
     now = time.time() if now is None else now
     try:
         last = float(_click_stamp_path(runtime_dir).read_text().strip())
@@ -224,9 +281,9 @@ def wait_login_click_spacing(runtime_dir, now=None, sleep=None):
         return
     if last > now:
         return
-    delay = LOGIN_CLICK_SPACING_SECS - (now - last)
+    delay = spacing_secs - (now - last)
     if delay > 0:
-        sleep(min(delay, LOGIN_CLICK_SPACING_SECS))
+        sleep(min(delay, spacing_secs))
 
 
 def record_login_click(runtime_dir, now=None):
@@ -559,8 +616,8 @@ def attempt_login_click(wid, state=None):
         # exact point that will be clicked: a real pointer click
         # lands on whatever is topmost at those coordinates. A
         # covered point is a "not yet" — no click, and no second
-        # activation (that would bypass _ensure_active's 30 s rate
-        # limit and re-ring the attention bell); the next attempt
+        # activation (that would bypass _ensure_active's rate limit
+        # and re-ring the attention bell); the next attempt
         # re-raises and re-checks. A fail-open check (see
         # _find_coverer) returns None here and the click proceeds.
         coverer = _find_coverer(wid, sx, sy)
@@ -611,9 +668,9 @@ class LoginClickState:
     """Per-launch-attempt auto-click state: done after a verified
     click, dead after the timeout, and click attempts at most every
     `retry_interval_secs` — GW2_LOGIN_CLICK_RETRY_SECS from config.sh
-    (default LOGIN_CLICK_MIN_INTERVAL_SECS = 10 s) — so a window that
-    is not the login size does not burn CPU in the supervisor's 5 s
-    hunt loop.
+    (default LOGIN_CLICK_MIN_INTERVAL_SECS = 5 s) — so a window that
+    is not the login size does not burn CPU in the supervisor's hunt
+    loop.
 
     The timeout counts from when the window first becomes ACTIVE, not
     from first sighting: the supervisor constructs the state with
@@ -624,14 +681,19 @@ class LoginClickState:
     bounded: a click that leaves the window at the login size counts
     against MAX_CLICKS_PER_LAUNCH, and the launch gives up once they
     are spent. Activation requests are rate-limited too
-    (ACTIVATION_RETRY_MIN_SECS), so a refused activation does not
-    re-ring the desktop's attention bell every attempt.
+    (GW2_ACTIVATION_RETRY_SECS, default ACTIVATION_RETRY_MIN_SECS =
+    15 s), so a refused activation does not re-ring the desktop's
+    attention bell every attempt. `give_up_reason` names why the
+    launch gave up (budget spent / deadline expired), for the
+    login-status file — None when it has not given up.
     """
 
-    def __init__(self, deadline_mono, retry_interval_secs=None):
+    def __init__(self, deadline_mono, retry_interval_secs=None,
+                 activation_retry_secs=None):
         self.deadline = deadline_mono
         self.done = False
         self.gave_up = False
+        self.give_up_reason = None
         self.last_reason = None
         self.last_attempt_mono = 0.0
         self.activated = False
@@ -648,6 +710,16 @@ class LoginClickState:
             interval = LOGIN_CLICK_MIN_INTERVAL_SECS
         self.retry_interval_secs = (interval if interval >= 1
                                     else LOGIN_CLICK_MIN_INTERVAL_SECS)
+        # Same pattern for the activation rate-limit: the configured
+        # GW2_ACTIVATION_RETRY_SECS, else the default.
+        try:
+            act = (float(activation_retry_secs)
+                   if activation_retry_secs is not None
+                   else ACTIVATION_RETRY_MIN_SECS)
+        except (TypeError, ValueError):
+            act = ACTIVATION_RETRY_MIN_SECS
+        self.activation_retry_secs = (act if act >= 1
+                                      else ACTIVATION_RETRY_MIN_SECS)
 
     def note_activated(self, now):
         """First successful activation: anchor the deadline here."""
@@ -659,7 +731,7 @@ class LoginClickState:
         """True when a windowactivate request may be issued (rate
         limit across attempts — a refused request must not re-ring
         the desktop's attention bell on every attempt)."""
-        return now - self.last_activate_mono >= ACTIVATION_RETRY_MIN_SECS
+        return now - self.last_activate_mono >= self.activation_retry_secs
 
     def note_activate(self, now):
         self.last_activate_mono = now
@@ -685,7 +757,8 @@ class LoginClickState:
         self.done = True
 
 
-def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None):
+def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None,
+                      spacing_secs=None):
     """One auto-click step for the supervisor loop. No-op when the
     feature is off, done, or not due yet; logs state changes and the
     first skip reason only, so the per-account log stays terse — except
@@ -696,13 +769,18 @@ def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None):
     stamp: before clicking, the step waits out the cross-account
     spacing (see wait_login_click_spacing) and records its own click
     afterwards, so two accounts never click LOG IN within
-    LOGIN_CLICK_SPACING_SECS of each other. None skips the spacing
-    (the supervisor always passes its runtime dir)."""
+    `spacing_secs` of each other (configured
+    GW2_LOGIN_CLICK_SPACING_SECS; None takes the default). None
+    skips the spacing (the supervisor always passes its runtime
+    dir). On give-up, `state.give_up_reason` names why — the
+    supervisor writes it into the login-status file."""
     if state is None or state.done:
         return
     if state.expired(now):
         if not state.gave_up:
             state.gave_up = True
+            state.give_up_reason = (
+                f"{LOGIN_CLICK_TIMEOUT_SECS}s deadline expired")
             state.done = True
             log(f"Auto-click LOG IN gave up for {name}: login did not "
                 f"complete within {LOGIN_CLICK_TIMEOUT_SECS}s after the "
@@ -711,7 +789,7 @@ def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None):
     if not state.should_attempt(now):
         return
     state.note_attempt(now)
-    wait_login_click_spacing(spacing_dir)
+    wait_login_click_spacing(spacing_dir, spacing_secs=spacing_secs)
     clicked, confirmed, reason = attempt_login_click(wid, state)
     if clicked:
         record_login_click(spacing_dir)
@@ -725,6 +803,9 @@ def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None):
         # from fresh state, bounded.
         if state.note_click_missed():
             state.gave_up = True
+            state.give_up_reason = (
+                f"click budget spent, {MAX_CLICKS_PER_LAUNCH} "
+                "missed clicks")
             state.done = True
             log(f"Auto-click LOG IN gave up for {name}: still the "
                 f"{LOGIN_WINDOW_WIDTH}x{LOGIN_WINDOW_HEIGHT} login "
@@ -736,3 +817,77 @@ def maybe_click_login(state, wid, name, now, log=print, spacing_dir=None):
     elif reason != state.last_reason:
         state.last_reason = reason
         log(f"Auto-click LOG IN not yet for {name}: {reason}.")
+
+
+def dismiss_2fa_prompt(wid, offset_frac, name, state=None, log=print):
+    """One click on the two-factor signup prompt's REMIND ME LATER
+    button, after a verified LOG IN click. `offset_frac` is the
+    button centre as (x, y) fractions of the 1204x584 reference
+    capture (GW2_2FA_BUTTON_OFFSET_FRAC, measured from a full-window
+    screenshot with the prompt visible) — applied with the
+    height-scaling anchor rule in two_fa_click_point, not as
+    fractions of the live window size. None means unconfigured and
+    this function is never called (the supervisor logs that once
+    instead of clicking blind). Returns True when the click
+    happened.
+
+    Same safety shape as the login click, minus what does not
+    apply: the window must be active first (same _ensure_active and
+    rate-limit) and the geometry is read fresh immediately before
+    the click; the stacking check refuses a covered button; the
+    pointer is saved and restored. Differences, all deliberate:
+    there is NO 1120x976 size gate (the post-login window is the
+    game window at character select, at the account's own
+    resolution), NO verification (nothing geometric changes when
+    the prompt is dismissed — the window stays the same size, so
+    there is nothing to poll for), and NO retry — one attempt, log
+    the outcome, move on. The click point comes from
+    two_fa_click_point: the measured offset, anchored to the
+    window's top-left corner and scaled by height only — never a
+    width fraction of the live window. The caller waits
+    GW2_2FA_DISMISS_DELAY_SECS after the verified LOG IN click
+    before calling this, and only calls it once per launch. That
+    delay is SHORT on purpose (default 1 s): the 2FA text is part
+    of the READY screen itself, which has auto-play checked and
+    fires ~5 s after the screen appears — and the verified LOG IN
+    click IS the READY screen appearing, so the countdown is
+    already running; waiting the full 5 s would miss it."""
+    if offset_frac is None:
+        return False
+    if not shutil.which("xdotool"):
+        log(f"2FA dismiss not done for {name}: xdotool is missing.")
+        return False
+    mouse_before = get_mouse_location()
+    try:
+        active, reason = _ensure_active(wid, state)
+        if not active:
+            log(f"2FA dismiss not done for {name}: {reason}.")
+            return False
+        geom = _window_geometry(wid)
+        if geom is None:
+            log(f"2FA dismiss not done for {name}: could not read "
+                "window geometry.")
+            return False
+        sx, sy = two_fa_click_point(geom, offset_frac)
+        coverer = _find_coverer(wid, sx, sy)
+        if coverer is not None:
+            cover_wid, cover_name = coverer
+            who = (f"{cover_name!r} (window {cover_wid})"
+                   if cover_name else f"window {cover_wid}")
+            log(f"2FA dismiss not done for {name}: REMIND ME LATER "
+                f"button covered by {who}; skipping.")
+            return False
+        run_cmd(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
+                check=False)
+        run_cmd(["xdotool", "click", "1"], check=False)
+        log(f"2FA dismiss clicked for {name}: clicked at ({sx}, {sy}) "
+            f"[window {_geom_summary(geom)}].")
+        return True
+    finally:
+        if mouse_before is not None:
+            try:
+                run_cmd(["xdotool", "mousemove",
+                         str(mouse_before[0]), str(mouse_before[1])],
+                        check=False)
+            except Exception:
+                pass

@@ -63,3 +63,47 @@ def test_write_never_raises_on_unwritable_dir(tmp_path, monkeypatch):
 
     monkeypatch.setattr("gw2_alt_gui.login_status.Path.write_text", _boom)
     write_login_status(tmp_path, "alt", "clicked")  # no raise
+
+
+# --- reason line (second line of the file) ---
+
+from gw2_alt_gui.login_status import read_login_status_detail
+
+
+def test_reason_round_trip(tmp_path):
+    write_login_status(tmp_path, "alt", "gave-up",
+                       "click budget spent, 3 missed clicks")
+    assert read_login_status_detail(tmp_path, "alt") == (
+        "gave-up", "click budget spent, 3 missed clicks")
+    # read_login_status still returns just the outcome.
+    assert read_login_status(tmp_path, "alt") == "gave-up"
+
+
+def test_reason_none_when_absent(tmp_path):
+    write_login_status(tmp_path, "alt", "clicked")
+    assert read_login_status_detail(tmp_path, "alt") == ("clicked", None)
+
+
+def test_old_format_file_parses(tmp_path):
+    (tmp_path / "alt.login-status").write_text("exited\n")
+    assert read_login_status_detail(tmp_path, "alt") == ("exited", None)
+    assert read_login_status(tmp_path, "alt") == "exited"
+
+
+def test_reason_newlines_collapsed_and_capped(tmp_path):
+    write_login_status(tmp_path, "alt", "error",
+                       "line1\nline2\n" + "x" * 300)
+    outcome, reason = read_login_status_detail(tmp_path, "alt")
+    assert outcome == "error"
+    assert "\n" not in reason
+    assert len(reason) <= 200
+
+
+def test_corrupt_first_line_is_none(tmp_path):
+    (tmp_path / "alt.login-status").write_text("bogus\nsome reason\n")
+    assert read_login_status_detail(tmp_path, "alt") == (None, None)
+    assert read_login_status(tmp_path, "alt") is None
+
+
+def test_missing_file_detail_is_none(tmp_path):
+    assert read_login_status_detail(tmp_path, "alt") == (None, None)

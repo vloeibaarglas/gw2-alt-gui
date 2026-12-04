@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from .constants import DEBUG
-from .config import load_settings, save_settings
+from .config import _parse_offset_frac, load_settings, save_settings
 from .placement import (
     clear_window_placement,
     get_window_placement,
@@ -97,10 +97,54 @@ class GW2Launcher:
         self.grid_ar = str(config.get('GW2_GRID_AR') or "16:9")
         self.auto_click_login = bool(config.get('GW2_AUTO_CLICK_LOGIN', False))
         try:
-            secs = int(config.get('GW2_LOGIN_CLICK_RETRY_SECS', 10))
-            self.login_click_retry_secs = secs if secs >= 1 else 10
+            secs = int(config.get('GW2_LOGIN_CLICK_RETRY_SECS', 5))
+            self.login_click_retry_secs = secs if secs >= 1 else 5
         except (TypeError, ValueError):
-            self.login_click_retry_secs = 10
+            self.login_click_retry_secs = 5
+        try:
+            secs = float(config.get('GW2_HUNT_POLL_SECS', 2))
+            self.hunt_poll_secs = secs if secs >= 0.5 else 2
+        except (TypeError, ValueError):
+            self.hunt_poll_secs = 2
+        try:
+            secs = int(config.get('GW2_ACTIVATION_RETRY_SECS', 15))
+            self.activation_retry_secs = secs if secs >= 1 else 15
+        except (TypeError, ValueError):
+            self.activation_retry_secs = 15
+        try:
+            secs = float(config.get('GW2_LOGIN_GATE_TIMEOUT_SECS', 90))
+            self.login_gate_timeout_secs = secs if secs >= 1 else 90
+        except (TypeError, ValueError):
+            self.login_gate_timeout_secs = 90
+        try:
+            secs = float(config.get('GW2_LOGIN_CLICK_SPACING_SECS', 3.0))
+            self.login_click_spacing_secs = secs if secs >= 0 else 3.0
+        except (TypeError, ValueError):
+            self.login_click_spacing_secs = 3.0
+        try:
+            secs = float(config.get('GW2_2FA_DISMISS_DELAY_SECS', 1))
+            # Range 0-5 s: the READY screen's auto-play fires ~5 s
+            # after it appears, so a longer wait would miss it.
+            self.two_fa_dismiss_delay_secs = secs if 0 <= secs <= 5 else 1
+        except (TypeError, ValueError):
+            self.two_fa_dismiss_delay_secs = 1
+        # 2FA dismiss: the flag alone does not enable it — the button
+        # offset must also be configured (None = unmeasured, disabled).
+        # The value may arrive as a raw "x,y" string or as the tuple
+        # load_config already parsed; both go through the same check.
+        # The flag likewise arrives as a bool from load_config or as
+        # a "0"/"1" string from a hand-built config — "0" must not
+        # read as True the way bool("0") does.
+        dismiss_raw = config.get('GW2_DISMISS_2FA_PROMPT', True)
+        if isinstance(dismiss_raw, bool):
+            self.dismiss_2fa_prompt = dismiss_raw
+        elif isinstance(dismiss_raw, str):
+            self.dismiss_2fa_prompt = (
+                dismiss_raw.strip().lower() in ("1", "true"))
+        else:
+            self.dismiss_2fa_prompt = bool(dismiss_raw)
+        self.two_fa_button_offset_frac = _parse_offset_frac(
+            config.get('GW2_2FA_BUTTON_OFFSET_FRAC', (0.212, 0.591)))
         self.game_exe = get_game_exe(self.wine_prefix)
         self.gfx_file = f"GFXSettings.{self.game_exe}.xml"
         self.memory_limit_cmd = build_memory_limit_cmd(config)

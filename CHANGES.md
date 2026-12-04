@@ -15,6 +15,45 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## Click events in the GUI log, configurable timings, and the 2FA dismiss
+
+Three things, one branch. (1) Clicking is now visible in the GUI
+Event log: the status poll tails each running account's
+`<name>.log` and mirrors just the supervisor's lines (auto-click
+attempts, window found/skipped, drift stops, 2FA dismiss) into the
+log, one line per attempt outcome — the game/Proton output never
+reaches it — and the login-status file carries a second line with
+the reason, so a give-up reads "gave-up: click budget spent, 3
+missed clicks" and an exit reads "exited: game exited (rc=1)"
+instead of a bare outcome. (2) The timings are configurable and
+relaxed a bit: the hunt poll is 5 s → 2 s (`GW2_HUNT_POLL_SECS`),
+the activation rate-limit 30 s → 15 s
+(`GW2_ACTIVATION_RETRY_SECS` — a refused activation was the
+"dozens of seconds" wait between the window popping up and the
+click; the trade-off is a refused request can re-ring the desktop
+attention bell at most every 15 s now), the click retry interval
+10 s → 5 s (`GW2_LOGIN_CLICK_RETRY_SECS`), and the gate timeout
+(90 s) and click spacing (3 s) are now options too
+(`GW2_LOGIN_GATE_TIMEOUT_SECS`, `GW2_LOGIN_CLICK_SPACING_SECS`),
+all in config.sh and the Settings dialog with the usual
+invalid-value fallbacks. (3) The 2FA signup prompt gets one
+dismiss click: after a verified LOG IN click, the supervisor waits
+`GW2_2FA_DISMISS_DELAY_SECS` (default 1 s) and clicks REMIND ME
+LATER once — same activation, fresh geometry, and stacking check
+as the login click, no size gate, no retry — and only after the
+"clicked" status is written, so it never holds the next launch.
+Its position is `GW2_2FA_BUTTON_OFFSET_FRAC` ("x,y" fractions of
+the 1204x584 reference capture, measured 0.212,0.591 — the button
+centre is (255, 345) px in that capture), applied with the
+height-scaling anchor rule: the click is computed from the
+window's top-left corner, scaled by live height / 584, never as
+a width fraction of the live window, because the capture's right
+edge is unclear (transparency). The delay is 1 s, not 5 s, on
+purpose: the prompt sits on the READY screen, whose auto-play
+fires ~5 s after the screen appears — and the verified LOG IN
+click IS that screen appearing — so waiting the full 5 s would
+miss it (range 0-5 s).
+
 ## 34e406a — Readiness-gated launch queue (Gw2Launcher's mechanism, ported) (2026-12-03)
 
 Launches are now strictly sequential on login readiness, not just
