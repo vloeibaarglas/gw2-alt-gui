@@ -5,7 +5,7 @@ The supervisor runs in its own process and its messages go to the
 terminal and to <runtime>/<name>.log — never to the GUI's in-memory
 event log, which only the GUI process writes. That left the GUI log
 blind to the whole login-click story: it showed "Starting alt" and
-"login phase resolved (clicked)" with nothing in between, so a
+"login phase resolved (launched)" with nothing in between, so a
 launch that waited dozens of seconds looked like nothing was
 happening. The GUI's poll loop (every 2 s) tails each running
 account's log file and mirrors just the supervisor's lines into the
@@ -15,8 +15,8 @@ Only supervisor lines are mirrored, matched by their distinctive
 prefixes — the file is mostly game/Proton output, and none of that
 ever reaches the GUI log:
 
-* "Auto-click ..." / "Auto-clicked ..." — every click attempt
-  outcome and give-up (maybe_click_login).
+* "Auto-click ..." / "Auto-clicked ..." — every sequence step
+  outcome and failure (LoginSequence).
 * "Found game window ..." / "Skipped window ..." /
   "Skipped non-game window ..." — the hunt (supervisor.py).
 * "Window placement ..." — drift-correction stops.

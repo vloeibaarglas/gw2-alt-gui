@@ -44,12 +44,12 @@ CONFIG_DEFAULTS = [
     ("GW2_GRID_SCREEN", '"0"'),
     ("GW2_GRID_AR", '"16:9"'),
     ("GW2_AUTO_CLICK_LOGIN", '"0"'),
-    ("GW2_LOGIN_CLICK_RETRY_SECS", '"5"'),
     ("GW2_HUNT_POLL_SECS", '"2"'),
-    ("GW2_ACTIVATION_RETRY_SECS", '"15"'),
     ("GW2_LOGIN_GATE_TIMEOUT_SECS", '"90"'),
     ("GW2_LOGIN_CLICK_SPACING_SECS", '"3"'),
-    ("GW2_2FA_DISMISS_DELAY_SECS", '"1"'),
+    ("GW2_2FA_DISMISS_DELAY_SECS", '"3"'),
+    ("GW2_2FA_AUTOPLAY_WAIT_SECS", '"5"'),
+    ("GW2_LOGIN_FINAL_WAIT_SECS", '"10"'),
     ("GW2_2FA_BUTTON_OFFSET_FRAC", '"0.212,0.591"'),
     ("GW2_DISMISS_2FA_PROMPT", '"1"'),
     ("GW2_THEME", '"system"'),
@@ -61,12 +61,12 @@ CONFIG_TAIL_NAMES = (
     "GW2_GRID_SCREEN",
     "GW2_GRID_AR",
     "GW2_AUTO_CLICK_LOGIN",
-    "GW2_LOGIN_CLICK_RETRY_SECS",
     "GW2_HUNT_POLL_SECS",
-    "GW2_ACTIVATION_RETRY_SECS",
     "GW2_LOGIN_GATE_TIMEOUT_SECS",
     "GW2_LOGIN_CLICK_SPACING_SECS",
     "GW2_2FA_DISMISS_DELAY_SECS",
+    "GW2_2FA_AUTOPLAY_WAIT_SECS",
+    "GW2_LOGIN_FINAL_WAIT_SECS",
     "GW2_2FA_BUTTON_OFFSET_FRAC",
     "GW2_DISMISS_2FA_PROMPT",
     "GW2_THEME",
@@ -80,13 +80,13 @@ CONFIG_DEFAULT_COMMENTS = {
     "GW2_DISABLE_WAYLAND_WARNING": 'Set to "1" to hide the Wayland/xdotool warning at startup.',
     "GW2_GRID_SCREEN": "Screen index for Grid Layout (0 = first screen).",
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
-    "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to click the LOG IN button up to 3 clicks per launch (fixed offset in the 1120x976 login window).',
-    "GW2_LOGIN_CLICK_RETRY_SECS": "Seconds between LOG IN auto-click attempts.",
+    "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to run the login sequence (one LOG IN click, then the 2FA dismiss clicks and the main-window check) after the login window appears. Off by default.',
     "GW2_HUNT_POLL_SECS": "Seconds between game-window searches while hunting for a window.",
-    "GW2_ACTIVATION_RETRY_SECS": "Seconds between windowactivate requests when the game window will not come forward (a refused request can re-ring the desktop attention bell).",
     "GW2_LOGIN_GATE_TIMEOUT_SECS": "Longest the queue waits for one account's login phase before starting the next launch.",
     "GW2_LOGIN_CLICK_SPACING_SECS": "Minimum gap between LOG IN clicks across accounts.",
-    "GW2_2FA_DISMISS_DELAY_SECS": "Seconds to wait after a verified LOG IN click before dismissing the two-factor signup prompt. Short on purpose (default 1 s): the prompt sits on the READY screen, whose auto-play fires ~5 s after the screen appears — and the verified click IS that screen appearing — so waiting the full 5 s would miss it. Range 0-5 s.",
+    "GW2_2FA_DISMISS_DELAY_SECS": "Seconds to wait after the LOG IN click before the first 2FA dismiss click. The login transition takes instant to 5 s, so the first click can land during it — the second 2FA click is the safety net for that. Range 0-5 s.",
+    "GW2_2FA_AUTOPLAY_WAIT_SECS": "Seconds to wait after the first 2FA click for the window to disappear / the main window to appear (the READY screen's auto-play timer is ~5 s). If the window is still there, the 2FA button is clicked again. Range 0-60 s.",
+    "GW2_LOGIN_FINAL_WAIT_SECS": "Seconds to wait after the second 2FA click for the main window before logging a failure. Range 0-60 s.",
     "GW2_2FA_BUTTON_OFFSET_FRAC": 'REMIND ME LATER button centre as "x,y" fractions of the 1204x584 reference capture (measured: 0.212,0.591). Applied with the height-scaling anchor rule, not as fractions of the live window. Empty = the 2FA dismiss is disabled.',
     "GW2_DISMISS_2FA_PROMPT": 'Set to "1" to click REMIND ME LATER on the two-factor signup prompt after sign-in (only when auto-click is on, and only when the button offset is set).',
     "GW2_THEME": 'Colour scheme: "system" follows the desktop, "light" / "dark" force it.',
@@ -367,12 +367,12 @@ def load_config():
     echo "CONF_GRIDSCREEN::$GW2_GRID_SCREEN"
     echo "CONF_GRIDAR::$GW2_GRID_AR"
     echo "CONF_AUTOCLICK::$GW2_AUTO_CLICK_LOGIN"
-    echo "CONF_RETRYSECS::$GW2_LOGIN_CLICK_RETRY_SECS"
     echo "CONF_HUNTPOLL::$GW2_HUNT_POLL_SECS"
-    echo "CONF_ACTRETRY::$GW2_ACTIVATION_RETRY_SECS"
     echo "CONF_GATETIMEOUT::$GW2_LOGIN_GATE_TIMEOUT_SECS"
     echo "CONF_SPACING::$GW2_LOGIN_CLICK_SPACING_SECS"
     echo "CONF_2FADELAY::$GW2_2FA_DISMISS_DELAY_SECS"
+    echo "CONF_2FAAUTOPLAY::$GW2_2FA_AUTOPLAY_WAIT_SECS"
+    echo "CONF_FINALWAIT::$GW2_LOGIN_FINAL_WAIT_SECS"
     echo "CONF_2FAOFFSET::$GW2_2FA_BUTTON_OFFSET_FRAC"
     echo "CONF_DISMISS2FA::$GW2_DISMISS_2FA_PROMPT"
     echo "CONF_THEME::$GW2_THEME"
@@ -406,12 +406,12 @@ def load_config():
         'GW2_GRID_SCREEN': 0,
         'GW2_GRID_AR': "16:9",
         'GW2_AUTO_CLICK_LOGIN': False,
-        'GW2_LOGIN_CLICK_RETRY_SECS': 5,
         'GW2_HUNT_POLL_SECS': 2,
-        'GW2_ACTIVATION_RETRY_SECS': 15,
         'GW2_LOGIN_GATE_TIMEOUT_SECS': 90,
         'GW2_LOGIN_CLICK_SPACING_SECS': 3.0,
-        'GW2_2FA_DISMISS_DELAY_SECS': 1,
+        'GW2_2FA_DISMISS_DELAY_SECS': 3,
+        'GW2_2FA_AUTOPLAY_WAIT_SECS': 5,
+        'GW2_LOGIN_FINAL_WAIT_SECS': 10,
         'GW2_2FA_BUTTON_OFFSET_FRAC': (0.212, 0.591),
         'GW2_DISMISS_2FA_PROMPT': True,
         'GW2_THEME': 'system',
@@ -452,16 +452,6 @@ def load_config():
             config['GW2_GRID_AR'] = val.strip()
         elif key == 'CONF_AUTOCLICK':
             config['GW2_AUTO_CLICK_LOGIN'] = val.strip() == '1'
-        elif key == 'CONF_RETRYSECS' and val:
-            # Seconds between auto-click attempts. Anything unparsable
-            # or below 1 s is not a retry interval — keep the 5 s
-            # default instead of spinning tight or never retrying.
-            try:
-                secs = int(val)
-                if secs >= 1:
-                    config['GW2_LOGIN_CLICK_RETRY_SECS'] = secs
-            except ValueError:
-                pass
         elif key == 'CONF_HUNTPOLL' and val:
             # Seconds between window searches. Below 0.5 s the hunt
             # loop spins on xdotool — keep the 2 s default.
@@ -469,16 +459,6 @@ def load_config():
                 secs = float(val)
                 if secs >= 0.5:
                     config['GW2_HUNT_POLL_SECS'] = secs
-            except ValueError:
-                pass
-        elif key == 'CONF_ACTRETRY' and val:
-            # Seconds between windowactivate requests. Below 1 s the
-            # attention bell re-rings on every attempt — keep the
-            # 15 s default.
-            try:
-                secs = int(val)
-                if secs >= 1:
-                    config['GW2_ACTIVATION_RETRY_SECS'] = secs
             except ValueError:
                 pass
         elif key == 'CONF_GATETIMEOUT' and val:
@@ -500,17 +480,35 @@ def load_config():
             except ValueError:
                 pass
         elif key == 'CONF_2FADELAY' and val:
-            # Seconds to wait after a verified LOG IN click before
-            # the 2FA dismiss. Short on purpose: the prompt is part
-            # of the READY screen, whose auto-play fires ~5 s after
-            # the screen appears — and the verified click IS that
-            # screen appearing — so the wait must stay inside that
-            # window. Range 0-5 s; anything outside keeps the 1 s
-            # default.
+            # Seconds to wait after the LOG IN click before the first
+            # 2FA dismiss click. The login transition takes instant
+            # to 5 s, so the first click can land during it — the
+            # second 2FA click is the safety net. Range 0-5 s;
+            # anything outside keeps the 3 s default.
             try:
                 secs = float(val)
                 if 0 <= secs <= 5:
                     config['GW2_2FA_DISMISS_DELAY_SECS'] = secs
+            except ValueError:
+                pass
+        elif key == 'CONF_2FAAUTOPLAY' and val:
+            # Seconds to wait after the first 2FA click for the main
+            # window (the READY screen's auto-play timer is ~5 s).
+            # Range 0-60 s; anything outside keeps the 5 s default.
+            try:
+                secs = float(val)
+                if 0 <= secs <= 60:
+                    config['GW2_2FA_AUTOPLAY_WAIT_SECS'] = secs
+            except ValueError:
+                pass
+        elif key == 'CONF_FINALWAIT' and val:
+            # Seconds to wait after the second 2FA click for the
+            # main window before logging a failure. Range 0-60 s;
+            # anything outside keeps the 10 s default.
+            try:
+                secs = float(val)
+                if 0 <= secs <= 60:
+                    config['GW2_LOGIN_FINAL_WAIT_SECS'] = secs
             except ValueError:
                 pass
         elif key == 'CONF_2FAOFFSET' and val:
@@ -599,16 +597,10 @@ SETTINGS_OPTIONS = [
      "label": "Theme", "help": "Colour scheme: follow the desktop (System) or force Light / Dark. Applies immediately; same as View → Theme.",
      "section": "Launcher"},
     {"name": "GW2_AUTO_CLICK_LOGIN", "kind": "bool", "default": "0",
-     "label": "Auto-click LOG IN", "help": "Click the LOG IN button up to 3 clicks per launch (fixed offset in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
-     "section": "Launcher"},
-    {"name": "GW2_LOGIN_CLICK_RETRY_SECS", "kind": "int", "default": "5", "min": 1, "max": 120,
-     "label": "LOG IN retry interval (s)", "help": "Seconds between LOG IN auto-click attempts. Retries are at most 3 clicks per launch, within the 120 s window after the window becomes active.",
+     "label": "Auto-click LOG IN", "help": "Run the login sequence after the login window appears: one LOG IN click, then the 2FA dismiss clicks and the main-window check (fixed offsets in the 1120x976 login window). The game remembers the login itself; nothing is typed or stored.",
      "section": "Launcher"},
     {"name": "GW2_HUNT_POLL_SECS", "kind": "float", "default": "2", "min": 0.5, "max": 60,
      "label": "Window hunt interval (s)", "help": "Seconds between game-window searches while hunting for a window. Shorter finds the window sooner.",
-     "section": "Launcher"},
-    {"name": "GW2_ACTIVATION_RETRY_SECS", "kind": "int", "default": "15", "min": 1, "max": 120,
-     "label": "Activation retry (s)", "help": "Seconds between windowactivate requests when the game window will not come forward. A refused request can re-ring the desktop attention bell.",
      "section": "Launcher"},
     {"name": "GW2_LOGIN_GATE_TIMEOUT_SECS", "kind": "int", "default": "90", "min": 1, "max": 600,
      "label": "Login gate timeout (s)", "help": "Longest the queue waits for one account's login phase before starting the next launch.",
@@ -616,14 +608,20 @@ SETTINGS_OPTIONS = [
     {"name": "GW2_LOGIN_CLICK_SPACING_SECS", "kind": "float", "default": "3", "min": 0, "max": 30,
      "label": "Click spacing (s)", "help": "Minimum gap between LOG IN clicks across accounts (per-IP login throttle backstop).",
      "section": "Launcher"},
-    {"name": "GW2_2FA_DISMISS_DELAY_SECS", "kind": "float", "default": "1", "min": 0, "max": 5,
-     "label": "2FA dismiss delay (s)", "help": "Seconds to wait after a verified LOG IN click before dismissing the two-factor signup prompt. Short on purpose: the prompt sits on the READY screen, whose auto-play fires ~5 s after the screen appears — waiting the full 5 s would miss it. Range 0-5 s.",
+    {"name": "GW2_2FA_DISMISS_DELAY_SECS", "kind": "float", "default": "3", "min": 0, "max": 5,
+     "label": "2FA dismiss delay (s)", "help": "Seconds to wait after the LOG IN click before the first 2FA dismiss click. The login transition takes instant to 5 s, so the first click can land during it — the second 2FA click is the safety net. Range 0-5 s.",
+     "section": "Launcher"},
+    {"name": "GW2_2FA_AUTOPLAY_WAIT_SECS", "kind": "float", "default": "5", "min": 0, "max": 60,
+     "label": "2FA autoplay wait (s)", "help": "Seconds to wait after the first 2FA click for the window to disappear / the main window to appear (the READY screen's auto-play timer is ~5 s). If the window is still there, the 2FA button is clicked again. Range 0-60 s.",
+     "section": "Launcher"},
+    {"name": "GW2_LOGIN_FINAL_WAIT_SECS", "kind": "float", "default": "10", "min": 0, "max": 60,
+     "label": "Login final wait (s)", "help": "Seconds to wait after the second 2FA click for the main window before logging a failure. Range 0-60 s.",
      "section": "Launcher"},
     {"name": "GW2_2FA_BUTTON_OFFSET_FRAC", "kind": "offset", "default": "0.212,0.591",
      "label": "2FA button offset", "help": "REMIND ME LATER button centre as fractions of the 1204x584 reference capture, \"x,y\" (measured 0.212,0.591). Anchored to the window's top-left corner and scaled by height only — never a width fraction. Empty = dismiss disabled.",
      "section": "Launcher"},
     {"name": "GW2_DISMISS_2FA_PROMPT", "kind": "bool", "default": "1",
-     "label": "Dismiss 2FA prompt", "help": "After a verified LOG IN click, click REMIND ME LATER on the two-factor signup prompt. Only when auto-click is on, and only when the button offset is set.",
+     "label": "Dismiss 2FA prompt", "help": "After the LOG IN click, click REMIND ME LATER on the two-factor signup prompt (twice if the window is still there after the autoplay wait). Only when auto-click is on, and only when the button offset is set.",
      "section": "Launcher"},
     # Grid layout
     {"name": "GW2_GRID_SCREEN", "kind": "int", "default": "0", "min": 0, "max": 16,

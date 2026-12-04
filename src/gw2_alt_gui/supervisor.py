@@ -13,14 +13,12 @@ from .config import load_settings
 from .constants import DEBUG
 from .launcher import GW2Launcher
 from .login_click import (
-    ACTIVATION_RETRY_MIN_SECS,
-    LOGIN_CLICK_MIN_INTERVAL_SECS,
+    AUTOPLAY_WAIT_SECS,
+    FINAL_WAIT_SECS,
     LOGIN_CLICK_SPACING_SECS,
-    LOGIN_CLICK_TIMEOUT_SECS,
-    LoginClickState,
+    POST_LOGIN_DELAY_SECS,
+    LoginSequence,
     auto_click_config,
-    dismiss_2fa_prompt,
-    maybe_click_login,
 )
 from .login_status import (
     clear_login_status,
@@ -106,12 +104,13 @@ def _window_search_pattern(name):
 
     The hunt loop renames the window it finds to
     "Guild Wars 2 - <name>" on first sighting, then keeps hunting
-    every GW2_HUNT_POLL_SECS until the click is done or given up — so a retry needs
-    to find the RENAMED window again. The old exact pattern
-    "^Guild Wars 2$" never matched after the rename, which silently
-    killed every retry: the click state said "retrying (click 1 of
-    3)" but the loop never re-found the window, so maybe_click_login
-    was never called again and the account sat at login forever.
+    every GW2_HUNT_POLL_SECS until the login sequence resolves — so
+    a step needs to find the RENAMED window again. The old exact
+    pattern "^Guild Wars 2$" never matched after the rename, which
+    silently killed every retry: the click state said "retrying
+    (click 1 of 3)" but the loop never re-found the window, so
+    maybe_click_login was never called again and the account sat at
+    login forever.
     The optional group matches only this account's renamed window —
     another account's "Guild Wars 2 - <other>" does not match — and
     the ancestry check still disambiguates ownership, so including
@@ -121,8 +120,8 @@ def _window_search_pattern(name):
 
 
 def _prepare_window(launcher, name, win_id, sup_log):
-    """Launch-behind preparation, done only when a click attempt is
-    actually due (or the feature is off): rename the window to
+    """Launch-behind preparation, done only when the LOG IN click is
+    due (or the feature is off): rename the window to
     "Guild Wars 2 - <name>", confirm the rename and record the
     launch, and apply the stored placement. Returns True when a
     placement was applied, so the caller can start drift correction.
@@ -152,33 +151,6 @@ def _prepare_window(launcher, name, win_id, sup_log):
     return apply_stored_placement(name, win_id)
 
 
-def _maybe_dismiss_2fa(launcher, win_id, name, state, log):
-    """One 2FA signup-prompt dismiss after a verified LOG IN click.
-    Runs at most once per launch attempt (the caller guards it) and
-    never holds the queue gate — the caller writes the "clicked"
-    status before calling this.
-
-    Gating, in order: the feature must be on (GW2_DISMISS_2FA_PROMPT)
-    and the button offset must be configured
-    (GW2_2FA_BUTTON_OFFSET_FRAC); an unconfigured offset logs once
-    and nothing is clicked — a guessed position could land on a
-    character slot. Then wait GW2_2FA_DISMISS_DELAY_SECS for the
-    prompt to appear (a fixed wait: without vision there is nothing
-    to poll for), and take the one dismiss click.
-    """
-    if not getattr(launcher, "dismiss_2fa_prompt", False):
-        return
-    offset = getattr(launcher, "two_fa_button_offset_frac", None)
-    if offset is None:
-        log("2FA dismiss disabled: button offset not configured.")
-        return
-    try:
-        delay = float(getattr(launcher, "two_fa_dismiss_delay_secs", 5))
-    except (TypeError, ValueError):
-        delay = 5
-    if delay > 0:
-        time.sleep(delay)
-    dismiss_2fa_prompt(win_id, offset, name, state, log=log)
 
 
 def supervisor_main(name, config_data):
@@ -313,7 +285,7 @@ def supervisor_main(name, config_data):
             # PID and Window Hunting Loop
             # No time cap: hunt for as long as the game process is
             # alive. Once the window is found and rename + placement
-            # are done AND the click is done or given up, the loop
+            # are done AND the login sequence has resolved, the loop
             # just idles (sleep + proc check) until the game exits.
             target_pid = str(proc.pid)
 
@@ -321,11 +293,32 @@ def supervisor_main(name, config_data):
             window_prepared = False
             window_seen = False
             work_done = False
-            dismiss_done = False
             drift_watcher = None
             logged_skip_patcher = False
             logged_skip_ancestry = False
-            login_click_state = None
+            login_sequence = None
+
+            def prepare_once(wid):
+                """Launch-behind preparation, once per attempt: rename
+                + placement + drift watcher. Called by the login
+                sequence immediately before the LOG IN click — not on
+                first sighting. Renaming/placing on sighting yanked
+                the window while the user was busy and while other
+                accounts were still launching."""
+                nonlocal window_prepared, drift_watcher
+                if window_prepared:
+                    return
+                placed = _prepare_window(launcher, name, wid, sup_log)
+                window_prepared = True
+                if placed:
+                    # Drift correction for the placement just
+                    # applied (see PlacementDriftWatcher): the
+                    # target is the stored placement just applied.
+                    settings_geom = get_window_placement(
+                        load_settings(), name)
+                    if settings_geom is not None:
+                        drift_watcher = PlacementDriftWatcher(
+                            wid, settings_geom)
             while True:
                 if proc.poll() is not None:
                     break
@@ -404,24 +397,40 @@ def supervisor_main(name, config_data):
                     if win_id and game_pid:
                         now = time.monotonic()
                         if not window_seen:
-                            # First sighting this attempt: log it, and
-                            # start the click clock. A window found
-                            # late still gets its full 120 s — the
-                            # deadline is not set at hunt start, and
-                            # is re-anchored when the window first
-                            # becomes active (activation refused while
-                            # the user is busy does not burn it).
+                            # First sighting this attempt: log it and
+                            # start the login sequence. The sequence
+                            # itself decides what the window is (login
+                            # window, or already the main window) on
+                            # its first step.
                             window_seen = True
                             sup_log(f"Found game window {win_id} for {name}.")
                             if auto_click_ok:
-                                login_click_state = LoginClickState(
-                                    now + LOGIN_CLICK_TIMEOUT_SECS,
-                                    retry_interval_secs=getattr(
-                                        launcher, "login_click_retry_secs",
-                                        LOGIN_CLICK_MIN_INTERVAL_SECS),
-                                    activation_retry_secs=getattr(
-                                        launcher, "activation_retry_secs",
-                                        ACTIVATION_RETRY_MIN_SECS))
+                                login_sequence = LoginSequence(
+                                    name,
+                                    post_login_delay_secs=getattr(
+                                        launcher,
+                                        "two_fa_dismiss_delay_secs",
+                                        POST_LOGIN_DELAY_SECS),
+                                    autoplay_wait_secs=getattr(
+                                        launcher,
+                                        "two_fa_autoplay_wait_secs",
+                                        AUTOPLAY_WAIT_SECS),
+                                    final_wait_secs=getattr(
+                                        launcher, "login_final_wait_secs",
+                                        FINAL_WAIT_SECS),
+                                    dismiss_2fa=getattr(
+                                        launcher, "dismiss_2fa_prompt",
+                                        True),
+                                    two_fa_offset_frac=getattr(
+                                        launcher,
+                                        "two_fa_button_offset_frac",
+                                        None),
+                                    spacing_dir=launcher.runtime_dir,
+                                    spacing_secs=getattr(
+                                        launcher,
+                                        "login_click_spacing_secs",
+                                        LOGIN_CLICK_SPACING_SECS),
+                                    log=sup_log)
                             else:
                                 # Feature off: nothing to wait for —
                                 # prepare the window now, as before,
@@ -433,83 +442,40 @@ def supervisor_main(name, config_data):
                                 work_done = True
                         pid_file.write_text(game_pid)
 
-                        if not work_done and login_click_state is not None:
-                            # Launch-behind: the window is only touched
-                            # when a click attempt is actually due —
-                            # not on first sighting. Renaming/placing
-                            # on sighting yanked the window while the
-                            # user was busy and while other accounts
-                            # were still launching.
-                            if login_click_state.should_attempt(now):
-                                if not window_prepared:
-                                    placed = _prepare_window(
-                                        launcher, name, win_id, sup_log)
-                                    window_prepared = True
-                                    if placed:
-                                        # Drift correction for the
-                                        # placement just applied (see
-                                        # PlacementDriftWatcher): the
-                                        # target is the stored
-                                        # placement just applied.
-                                        settings_geom = get_window_placement(
-                                            load_settings(), name)
-                                        if settings_geom is not None:
-                                            drift_watcher = PlacementDriftWatcher(
-                                                win_id, settings_geom)
-                                # Auto-click LOG IN, once per launch attempt:
-                                # only after the rename + placement (placement
-                                # moves/resizes the window, so coordinates come
-                                # from geometry read after that), and only when
-                                # the window is the 1120x976 login window —
-                                # the click is window origin + a measured
-                                # fixed offset, no screenshot or template.
-                                # A miss just leaves the login screen as-is.
-                                # sup_log: supervisor lines go to the terminal
-                                # AND the per-account log file (the GUI Log
-                                # window only sees GUI-process events, so it
-                                # cannot show these — that is expected).
-                                maybe_click_login(
-                                    login_click_state, win_id, name, now,
-                                    log=sup_log,
-                                    spacing_dir=launcher.runtime_dir,
-                                    spacing_secs=getattr(
-                                        launcher,
-                                        "login_click_spacing_secs",
-                                        LOGIN_CLICK_SPACING_SECS))
+                        if not work_done and login_sequence is not None:
+                            # One sequence step per hunt iteration.
+                            # sup_log: supervisor lines go to the
+                            # terminal AND the per-account log file
+                            # (the GUI Log window only sees
+                            # GUI-process events, so it cannot show
+                            # these — that is expected).
+                            outcome, reason = login_sequence.step(
+                                win_id, now, prepare=prepare_once)
                             if drift_watcher is not None:
-                                outcome = drift_watcher.poll()
-                                if outcome == "aborted":
+                                drift_outcome = drift_watcher.poll()
+                                if drift_outcome == "aborted":
                                     sup_log(
                                         f"Window placement drift correction "
                                         f"stopped for {name}: the window "
                                         "moved unexpectedly (user drag?).")
                                     drift_watcher = None
-                                elif outcome in ("done", "expired"):
+                                elif drift_outcome in ("done", "expired"):
                                     drift_watcher = None
-                            if login_click_state.done:
+                            if outcome is not None:
                                 # The login phase resolved: release the
                                 # queue gate so the next account can
-                                # start. "clicked" when the click was
-                                # verified, "gave-up" when the budget
-                                # was spent or the deadline expired —
-                                # with the reason, so the GUI log can
-                                # say why instead of just "gave-up".
-                                if login_click_state.gave_up:
-                                    write_status(
-                                        "gave-up",
-                                        login_click_state.give_up_reason)
-                                else:
-                                    # Gate first, dismiss second: the
-                                    # 2FA dismiss (a delay + one click)
-                                    # must not hold the next launch,
-                                    # and it runs at most once per
-                                    # launch attempt.
-                                    write_status("clicked")
-                                    if not dismiss_done:
-                                        dismiss_done = True
-                                        _maybe_dismiss_2fa(
-                                            launcher, win_id, name,
-                                            login_click_state, sup_log)
+                                # start. "launched" when the main
+                                # window appeared, "failed" when the
+                                # sequence ran out with no main window
+                                # — with the reason, so the GUI log can
+                                # say why instead of just "failed".
+                                if not window_prepared:
+                                    # Already past login when first
+                                    # seen: the sequence never prepared
+                                    # the window (no click was due).
+                                    # Rename + place it now.
+                                    prepare_once(win_id)
+                                write_status(outcome, reason)
                                 work_done = True
 
                 except _SupervisorShutdown:

@@ -1,6 +1,6 @@
 """Stacking check for the geometric LOG IN click (no display, no game).
 
-attempt_login_click must not click when another window covers the
+click_login_button must not click when another window covers the
 LOG IN button: the check reads _NET_CLIENT_LIST_STACKING (bottom to
 top), walks down from the top to the game window, and the first
 window above it whose rectangle contains the click point is the
@@ -19,14 +19,13 @@ from gw2_alt_gui.login_click import (
     _find_coverer,
     _stacking_order,
     _window_visibility,
-    attempt_login_click,
+    click_login_button,
 )
 
 GAME_WID = 12345
 BROWSER_WID = 777
 OTHER_WID = 888
 LOGIN_GEOM = (100, 50, 1120, 976)
-LEFT_GEOM = (100, 50, 1600, 900)
 # The click point for LOGIN_GEOM: origin (100, 50) + offset (122, 584).
 CLICK_POINT = (222, 634)
 # A rectangle containing the click point (x 200-600, y 600-700).
@@ -144,6 +143,11 @@ def _click_calls(fake_run):
     return moves, clicks
 
 
+def _raises(fake_run):
+    return [c for c in fake_run.calls
+            if c[:2] == ["xdotool", "windowraise"]]
+
+
 def _activates(fake_run):
     return [c for c in fake_run.calls
             if c[:2] == ["xdotool", "windowactivate"]]
@@ -152,7 +156,7 @@ def _activates(fake_run):
 def _world(monkeypatch, stack, coverer_geom=None, coverer_state=None,
            coverer_name="Firefox", game_geoms=None, **kwargs):
     geometries = {GAME_WID: game_geoms or
-                  [LOGIN_GEOM, LOGIN_GEOM, LEFT_GEOM]}
+                  [LOGIN_GEOM, LOGIN_GEOM]}
     states = {}
     names = {}
     if coverer_geom is not None:
@@ -233,8 +237,8 @@ def test_no_coverer_click_proceeds(monkeypatch):
     # cover the click point, even though its rectangle contains it.
     fake_run, _ = _world(monkeypatch, [BROWSER_WID, GAME_WID],
                          coverer_geom=COVERING_GEOM)
-    clicked, confirmed, reason = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, reason = click_login_button(str(GAME_WID), "alt")
+    assert clicked
     assert "clicked at (222, 634)" in reason
     moves, clicks = _click_calls(fake_run)
     assert ["xdotool", "mousemove", "--sync", "222", "634"] in moves
@@ -244,18 +248,17 @@ def test_no_coverer_click_proceeds(monkeypatch):
 def test_coverer_above_blocks_click(monkeypatch):
     fake_run, world = _world(monkeypatch, [GAME_WID, BROWSER_WID],
                              coverer_geom=COVERING_GEOM)
-    clicked, confirmed, reason = attempt_login_click(str(GAME_WID))
+    clicked, reason = click_login_button(str(GAME_WID), "alt")
     assert not clicked
-    assert not confirmed
     assert "LOG IN button covered by 'Firefox' (window 777)" in reason
     _, clicks = _click_calls(fake_run)
     assert clicks == []
     # No move to the button at all — only the pointer restore.
     moves, _ = _click_calls(fake_run)
     assert moves == [["xdotool", "mousemove", "10", "20"]]
-    # No second activation: the raise already happened in
-    # _ensure_active, and the window was already active here, so
-    # the check must not issue a windowactivate of its own.
+    # The raise happens before the stacking check (a restack, no
+    # focus request); no windowactivate anywhere in the click path.
+    assert _raises(fake_run) == [["xdotool", "windowraise", "12345"]]
     assert _activates(fake_run) == []
     # The coverer's name was read (the one extra call, only on the
     # covered path).
@@ -265,8 +268,8 @@ def test_coverer_above_blocks_click(monkeypatch):
 def test_window_above_not_overlapping_point_click_proceeds(monkeypatch):
     fake_run, world = _world(monkeypatch, [GAME_WID, BROWSER_WID],
                              coverer_geom=FAR_GEOM)
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
     # The browser never overlapped the point, so its state was
     # never read: only windows containing the point cost a
     # state/desktop read.
@@ -280,8 +283,8 @@ def test_hidden_coverer_ignored(monkeypatch):
     fake_run, _ = _world(monkeypatch, [GAME_WID, BROWSER_WID],
                          coverer_geom=COVERING_GEOM,
                          coverer_state=(True, 0))
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
 
 
 def test_other_desktop_coverer_ignored(monkeypatch):
@@ -289,8 +292,8 @@ def test_other_desktop_coverer_ignored(monkeypatch):
                          coverer_geom=COVERING_GEOM,
                          coverer_state=(False, 1),
                          current_desktop=0)
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
 
 
 def test_sticky_coverer_blocks(monkeypatch):
@@ -299,7 +302,7 @@ def test_sticky_coverer_blocks(monkeypatch):
     fake_run, _ = _world(monkeypatch, [GAME_WID, BROWSER_WID],
                          coverer_geom=COVERING_GEOM,
                          coverer_state=(False, STICKY_DESKTOP))
-    clicked, confirmed, reason = attempt_login_click(str(GAME_WID))
+    clicked, reason = click_login_button(str(GAME_WID), "alt")
     assert not clicked
     assert "LOG IN button covered by 'Firefox'" in reason
 
@@ -310,13 +313,13 @@ def test_topmost_coverer_wins(monkeypatch):
     # coverer's name is never read).
     world = _FakeWorld(
         stack=[GAME_WID, BROWSER_WID, OTHER_WID],
-        geometries={GAME_WID: [LOGIN_GEOM, LOGIN_GEOM, LEFT_GEOM],
+        geometries={GAME_WID: [LOGIN_GEOM, LOGIN_GEOM],
                     BROWSER_WID: [COVERING_GEOM],
                     OTHER_WID: [COVERING_GEOM]},
         states={BROWSER_WID: (False, 0), OTHER_WID: (False, 0)},
         names={BROWSER_WID: "Firefox", OTHER_WID: "Konsole"})
     _setup(monkeypatch, world)
-    clicked, confirmed, reason = attempt_login_click(str(GAME_WID))
+    clicked, reason = click_login_button(str(GAME_WID), "alt")
     assert not clicked
     assert "LOG IN button covered by 'Konsole' (window 888)" in reason
     assert ["xdotool", "getwindowname", "888"] in world.calls
@@ -324,28 +327,28 @@ def test_topmost_coverer_wins(monkeypatch):
 
 
 def test_stacking_unreadable_fails_open(monkeypatch):
-    # xprop missing: the check is a safety net, and the old
-    # raise+retry+size-verification behaviour is the fallback.
+    # xprop missing: the check is a safety net, and the raise +
+    # sequence's final check is the fallback.
     fake_run, _ = _world(
         monkeypatch, [GAME_WID, BROWSER_WID],
         coverer_geom=COVERING_GEOM,
         stacking_error=FileNotFoundError("xprop"))
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
     # Property absent ("not found"): same fail-open.
     fake_run, _ = _world(
         monkeypatch, [GAME_WID, BROWSER_WID],
         coverer_geom=COVERING_GEOM,
         stacking_output="_NET_CLIENT_LIST_STACKING: not found.\n")
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
 
 
 def test_game_window_absent_from_stack_fails_open(monkeypatch):
     fake_run, _ = _world(monkeypatch, [BROWSER_WID, OTHER_WID],
                          coverer_geom=COVERING_GEOM)
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
 
 
 def test_check_uses_final_click_point(monkeypatch):
@@ -357,7 +360,7 @@ def test_check_uses_final_click_point(monkeypatch):
         monkeypatch, [GAME_WID, BROWSER_WID],
         coverer_geom=(224, 600, 400, 100),
         game_geoms=[(100, 50, 1120, 976), (104, 50, 1120, 976)])
-    clicked, confirmed, reason = attempt_login_click(str(GAME_WID))
+    clicked, reason = click_login_button(str(GAME_WID), "alt")
     assert not clicked
     assert "LOG IN button covered by 'Firefox'" in reason
 
@@ -369,10 +372,9 @@ def test_coverer_over_stale_point_only_click_proceeds(monkeypatch):
     fake_run, _ = _world(
         monkeypatch, [GAME_WID, BROWSER_WID],
         coverer_geom=(218, 600, 6, 100),
-        game_geoms=[(100, 50, 1120, 976), (104, 50, 1120, 976),
-                    (104, 50, 1600, 900)])
-    clicked, confirmed, _ = attempt_login_click(str(GAME_WID))
-    assert clicked and confirmed
+        game_geoms=[(100, 50, 1120, 976), (104, 50, 1120, 976)])
+    clicked, _ = click_login_button(str(GAME_WID), "alt")
+    assert clicked
     moves, _ = _click_calls(fake_run)
     assert ["xdotool", "mousemove", "--sync", "226", "634"] in moves
 
@@ -380,12 +382,12 @@ def test_coverer_over_stale_point_only_click_proceeds(monkeypatch):
 def test_coverer_name_unreadable_falls_back_to_wid(monkeypatch):
     world = _FakeWorld(
         stack=[GAME_WID, BROWSER_WID],
-        geometries={GAME_WID: [LOGIN_GEOM, LOGIN_GEOM, LEFT_GEOM],
+        geometries={GAME_WID: [LOGIN_GEOM, LOGIN_GEOM],
                     BROWSER_WID: [COVERING_GEOM]},
         states={BROWSER_WID: (False, 0)},
         names={BROWSER_WID: FileNotFoundError("getwindowname")})
     _setup(monkeypatch, world)
-    clicked, confirmed, reason = attempt_login_click(str(GAME_WID))
+    clicked, reason = click_login_button(str(GAME_WID), "alt")
     assert not clicked
     assert "LOG IN button covered by window 777" in reason
 

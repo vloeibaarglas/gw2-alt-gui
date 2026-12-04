@@ -76,15 +76,15 @@ running launcher without a restart.
 | `GW2_LAUNCH_DELAY` | `"5"` | Seconds between queued launches. |
 | `GW2_DISABLE_WAYLAND_WARNING` | `"0"` | Set to `"1"` to hide the Wayland/xdotool warning at startup (takes effect on next restart). |
 | `GW2_THEME` | `"system"` | Colour scheme: "system" follows the desktop, "light" / "dark" force it. |
-| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to click the LOG IN button up to 3 clicks per launch. Off by default. |
-| `GW2_LOGIN_CLICK_RETRY_SECS` | `"5"` | Seconds between LOG IN auto-click attempts. |
+| `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to run the auto-click sequence: click LOG IN, click the two-factor button, wait for the main window. Off by default. |
 | `GW2_HUNT_POLL_SECS` | `"2"` | Seconds between game-window searches while hunting for a window. |
-| `GW2_ACTIVATION_RETRY_SECS` | `"15"` | Seconds between `windowactivate` requests when the game window will not come forward. |
 | `GW2_LOGIN_GATE_TIMEOUT_SECS` | `"90"` | Longest the queue waits for one account's login phase before starting the next launch. |
 | `GW2_LOGIN_CLICK_SPACING_SECS` | `"3"` | Minimum gap between LOG IN clicks across accounts. |
-| `GW2_2FA_DISMISS_DELAY_SECS` | `"1"` | Seconds to wait after a verified LOG IN click before dismissing the two-factor signup prompt. Short on purpose: the prompt sits on the READY screen, whose auto-play fires ~5 s after the screen appears. Range 0-5 s. |
-| `GW2_2FA_BUTTON_OFFSET_FRAC` | `"0.212,0.591"` | REMIND ME LATER button centre as `"x,y"` fractions of the 1204x584 reference capture (measured); anchored to the window's top-left corner and scaled by height only — never a width fraction. Empty = the dismiss is disabled. |
-| `GW2_DISMISS_2FA_PROMPT` | `"1"` | Dismiss the two-factor signup prompt after sign-in (only when auto-click is on and the button offset is set). |
+| `GW2_2FA_DISMISS_DELAY_SECS` | `"3"` | Seconds to wait after the LOG IN click before the first two-factor click. Range 0-5 s. The login transition can take up to 5 s, so a slow transition may make the first click land early; the second click is the safety net. |
+| `GW2_2FA_AUTOPLAY_WAIT_SECS` | `"5"` | Seconds to wait after the first two-factor click for the main game window before clicking the two-factor button again. |
+| `GW2_LOGIN_FINAL_WAIT_SECS` | `"10"` | Seconds to wait after the second two-factor click for the main game window before logging a failure. |
+| `GW2_2FA_BUTTON_OFFSET_FRAC` | `"0.212,0.591"` | REMIND ME LATER button centre as `"x,y"` fractions of the 1204x584 reference capture (measured); anchored to the window's top-left corner and scaled by height only — never a width fraction. Empty = no two-factor clicks. |
+| `GW2_DISMISS_2FA_PROMPT` | `"1"` | Click the two-factor prompt's REMIND ME LATER button during the auto-click sequence (only when auto-click is on and the button offset is set). |
 | `GW2_GRID_SCREEN` | `"0"` | Screen index for Grid Layout (0 = first screen). |
 | `GW2_GRID_AR` | `"16:9"` | Target aspect ratio for Grid Layout, e.g. `16:9`. |
 | `GW2_MEMORY_MAX` | `""` | Per-account RAM cap (`systemd-run` scope), e.g. `8G`. Empty = no limit. |
@@ -133,10 +133,10 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   clients run at once, with `GW2_LAUNCH_DELAY` seconds between starts
   (set it in `config.sh` or via Settings → Settings…) — and the next
   launch does not START until the previous account's login phase has
-  resolved (its LOG IN click was verified, it gave up, or its game
+  resolved (its main window appeared, the sequence failed, or its game
   exited), so queued clients never fight for foreground. Each
   supervisor records the outcome in `<runtime>/<name>.login-status`
-  (`clicked` / `gave-up` / `disabled` / `exited` /
+  (`launched` / `failed` / `disabled` / `exited` /
   `window-never-found` / `error`); if a login never resolves, the
   queue proceeds after ~90 s rather than waiting forever. Accounts
   already queued or running are skipped; **Stop Queue** clears pending
@@ -184,42 +184,49 @@ never sees a password.
 
 ## Auto-click LOG IN (optional, off by default)
 
-With `GW2_AUTO_CLICK_LOGIN="1"`, the supervisor presses the LOG IN
-button up to 3 times per launch, after the game window appears. The game's own
-5-second auto-play then takes over. That is all it does: no typing, no
-stored credentials, one real mouse click. The click is purely
-geometric — window measurement plus a fixed offset in the fixed-size
-1120x976 login window. No screenshot and no image matching, so there
-is nothing to calibrate and no matching step to fail on a multi-account
-launch. Retries are at most 3 clicks per launch,
-`GW2_LOGIN_CLICK_RETRY_SECS` apart (default 5 s). Supervisor messages
-— including every auto-click attempt — go to the terminal, are appended
-to the per-account log `~/.cache/gw2alts/<account>.log`, and are
-mirrored into the GUI Event log (View → Event log) by the status poll,
-so the log shows the attempts, not just "Starting" and "login phase
-resolved". A give-up names its reason there (click budget spent, or
-the 120 s deadline expired), and a game that exits before its login
+With `GW2_AUTO_CLICK_LOGIN="1"`, the supervisor runs a short
+straight-line sequence after the game window appears at the login
+size (1120x976): click LOG IN, wait `GW2_2FA_DISMISS_DELAY_SECS`
+(default 3 s), click the two-factor prompt's REMIND ME LATER button,
+wait `GW2_2FA_AUTOPLAY_WAIT_SECS` (default 5 s) for the main game
+window, and if it has not appeared, click the two-factor button once
+more and wait up to `GW2_LOGIN_FINAL_WAIT_SECS` (default 10 s). That
+is all it does: no typing, no stored credentials, real mouse clicks
+only. The clicks are purely geometric — window measurement plus a
+fixed offset. No screenshot and no image matching, so there is
+nothing to calibrate and no matching step to fail on a multi-account
+launch. Supervisor messages — including every auto-click step — go
+to the terminal, are appended to the per-account log
+`~/.cache/gw2alts/<account>.log`, and are mirrored into the GUI Event
+log (View → Event log) by the status poll, so the log shows the
+steps, not just "Starting" and "login phase resolved". A failure
+names its reason there, and a game that exits before its login
 resolves names its exit code. How it works, in full, is in
 [ARCHITECTURE.md](ARCHITECTURE.md#auto-click-log-in).
 
-After a verified LOG IN click, the game shows a two-factor signup
-prompt; with `GW2_DISMISS_2FA_PROMPT="1"` (the default) the
-supervisor waits `GW2_2FA_DISMISS_DELAY_SECS` (default 1 s) and clicks
-its REMIND ME LATER button once, the same way as the LOG IN click
-(real mouse click, fresh geometry, stacking check). The button's
-position is `GW2_2FA_BUTTON_OFFSET_FRAC` — its centre as `"x,y"`
+The login and the two-factor prompt are the same window, at the same
+1120x976 size, so size can never verify the LOG IN click — the
+sequence never tries. It clicks LOG IN once, then clicks the
+two-factor button unconditionally (its position is
+`GW2_2FA_BUTTON_OFFSET_FRAC` — the REMIND ME LATER centre as `"x,y"`
 fractions of the 1204x584 reference capture it was measured from
 (0.212,0.591; the button centre is (255, 345) px in that capture).
 The click is anchored to the window's top-left corner and scaled by
 height only — never a width fraction of the live window — because
 the capture's right edge is unclear (transparency), so a wider live
 window must not push the button right. An empty offset means no
-dismiss, never a guessed click. The delay is short on purpose: the
-prompt sits on the READY screen, whose auto-play fires ~5 s after
-the screen appears — and the verified LOG IN click IS that screen
-appearing — so waiting the full 5 s would miss it. The dismiss runs
-after the "clicked" status is written, so it never holds the next
-launch.
+two-factor clicks, never a guessed click; `GW2_DISMISS_2FA_PROMPT`
+(default on) is the kill-switch. The first two-factor click is
+scheduled 3 s after the LOG IN click because the login transition
+can take up to 5 s; if it lands during the transition, the second
+click is the safety net. The clicks never activate the window
+(`windowraise` only) — a real mouse click lands on the window under
+the pointer whether it is focused or not, and the click focuses it
+as a side effect. If a click's target is covered by another window,
+that click is skipped and the sequence continues to the final check.
+The login phase resolves when the sequence ends: `launched` when a
+main window appears, `failed` when it does not — the status is
+written exactly once, and the queue gate releases either way.
 
 ## Wayland / xdotool
 

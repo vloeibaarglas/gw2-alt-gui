@@ -118,10 +118,11 @@ commented-out lines replaced, missing lines appended).
 
 `GW2Launcher` (launcher.py) turns the parsed config into attributes
 with the same guards: `max_clients` ≥ 1, `launch_delay` ≥ 0,
-`login_click_retry_secs` ≥ 1 (else 5), `hunt_poll_secs` ≥ 0.5 (else
-2), `activation_retry_secs` ≥ 1 (else 15), `login_gate_timeout_secs`
+`hunt_poll_secs` ≥ 0.5 (else 2), `login_gate_timeout_secs`
 ≥ 1 (else 90), `login_click_spacing_secs` ≥ 0 (else 3), and
-`two_fa_dismiss_delay_secs` in 0-5 (else 1). The 2FA button offset
+`two_fa_dismiss_delay_secs` in 0-5 (else 3),
+`two_fa_autoplay_wait_secs` in 0-60 (else 5), and
+`login_final_wait_secs` in 0-60 (else 10). The 2FA button offset
 parses to an (x, y) fraction tuple or None (unconfigured).
 
 ## Launch flow
@@ -132,12 +133,12 @@ thread that starts supervisors strictly one at a time, serialized on
 ported (see `login_status.py`). After starting a supervisor, the
 worker waits for that account's login phase to resolve before
 starting the next launch: the supervisor writes
-`<runtime>/<name>.login-status` (`clicked` / `gave-up` / `disabled`
+`<runtime>/<name>.login-status` (`launched` / `failed` / `disabled`
 / `exited` / `window-never-found` / `error`) when its login phase
 resolves, with an optional second line naming the reason — why a
-launch gave up, or the game exit code — which the worker logs
-("login phase resolved (gave-up: click budget spent, 3 missed
-clicks)"), and the gate also releases when the supervisor process
+login sequence failed, or the game exit code — which the worker logs
+("login phase resolved (failed: no main window after login
+sequence)"), and the gate also releases when the supervisor process
 exits or after `GW2_LOGIN_GATE_TIMEOUT_SECS` (default 90 s), so a
 dead window can never wedge the queue — every wait has a timeout
 (Gw2Launcher's indefinite waits are the bug, not the feature). `GW2_MAX_CLIENTS`
@@ -191,12 +192,12 @@ but each one lands instead of fighting the others for foreground.
    supervisor's game pid (up to 5 levels). Unreadable cmdline
    accepts the window; skipping a real game window is the failure,
    accepting a patcher is only a cosmetic rename. On first sighting
-   the window is only logged and the auto-click state is created —
+   the window is only logged and the auto-click sequence is created —
    the window is NOT renamed or placed yet (launch-behind, below).
    The rename to `Guild Wars 2 - <name>`, the stored placement,
    and "Launched" confirmation (only when the renamed window is
-   found alive) happen only when a click attempt is actually due,
-   inside the click path; the window is never touched just because
+   found alive) happen only when the LOG IN click is due, inside
+   the sequence's first step; the window is never touched just because
    it appeared, so a launch cannot yank focus while the user is busy
    or other accounts are still launching. (Auto-click off is the
    exception: the window is prepared on sighting and the login
@@ -206,10 +207,10 @@ but each one lands instead of fighting the others for foreground.
    consecutive checks — and aborts permanently when the window
    jumps somewhere that is neither the previous reading nor the
    target (the user dragged it, or the game left the login size),
-   so the correction never fights the user. Once the click is done
-   or given up, the loop idles until the game exits. The login
+   so the correction never fights the user. Once the sequence
+   resolves, the loop idles until the game exits. The login
    phase writes `<name>.login-status` exactly once per run:
-   `clicked` / `gave-up` on click resolution, `disabled` when the
+   `launched` / `failed` on sequence resolution, `disabled` when the
    feature is off, `exited` / `window-never-found` when the game
    exits first, `error` on setup failure — the queue's readiness
    gate reads it (see Queue above).
@@ -271,81 +272,93 @@ and the login window makes it sound:
   the click math, not a licence to click other-sized windows: the
   1120x976 size gate still applies.
 
-One attempt (`attempt_login_click`) proceeds in order:
+The sequence (`LoginSequence`, one per launch attempt, stepped by
+the hunt loop) is straight-line — no retries, no budget, no
+deadline — because login and the two-factor prompt are the same
+window at the same 1120x976 size, so size can never verify the LOG
+IN click and there is nothing to re-verify:
 
-1. **Active first** (`_ensure_active`): skip the request entirely
-   when the window is already active; otherwise issue one
-   `windowactivate` and poll the active state 3×0.5 s. Requests are
-   rate-limited to once per `GW2_ACTIVATION_RETRY_SECS` (default
-   15 s) across attempts — a refused `windowactivate` makes the
-   desktop mark the window "demands attention" (taskbar flash /
-   attention sound), and re-issuing it re-rings that bell. The limit
-   was 30 s and was relaxed at Jerry's word: a refused activation
-   was the "dozens of seconds" wait between the window popping up
-   and the click; the trade-off is a refused request can re-ring
-   the bell at most every 15 s now instead of 30 s.
-2. **Size gate**: the window must be the 1120x976 login window
-   (within the 8 px tolerance xdotool geometry has always carried).
-   Any other size is not the login window: no click, retry later.
-   The patcher needs no size test: the supervisor already tells
-   patcher from game by the owning process's cmdline.
-3. **Fresh geometry**: re-read immediately before the click; if the
-   window moved more than 8 px since the check, no click happens
-   from stale coordinates.
-4. **Stacking check** (`_find_coverer`): immediately before the
-   click, on the exact point about to be clicked, read the root
-   window's `_NET_CLIENT_LIST_STACKING` (EWMH, bottom-to-top) and
-   walk down from the top to the game window. The first window
-   above the game window whose rectangle contains the point is the
-   coverer: no click happens, and the log names it. Minimized
-   windows (`_NET_WM_STATE_HIDDEN`) and windows on another virtual
-   desktop cannot cover the point and are skipped; sticky windows
-   (`_NET_WM_DESKTOP` 0xFFFFFFFF, on all desktops) count. The check
-   fails open by design — an unreadable stacking list, a game
-   window absent from it, or unreadable per-window state all mean
-   "no coverer found" and the click proceeds as before, with
-   nothing extra logged. No second `windowactivate` is issued
-   inside the check. **Limit**: native Wayland windows do not
-   appear in X11's stacking list, so a Wayland window covering the
-   button cannot be detected this way; the raise and the retry
-   still bound that case.
-5. **The click**: a real mouse click (`xdotool mousemove --sync` +
-   `click 1`, not a synthetic window event, not Enter), at window
-   origin + the fractional offset applied to the live size. The
-   pointer position is saved first and restored after.
-6. **Verification, without a screenshot**: after a 3 s settle, poll
-   the window size until it leaves 1120x976 or 15 s from the click
-   (settle included). The game can take a few seconds to leave the
-   login screen, so a slow transition is not a miss. A window gone
-   entirely (id invalid) also counts as left: the game either
-   transitioned or exited, and either way there is nothing left to
-   click.
+1. **LOG IN click**: when the hunt first sees the account's window
+   at the login size, the supervisor renames and places it
+   (launch-behind, once per attempt — see step 4 above), then clicks
+   LOG IN once: size gate (1120x976 within the 8 px tolerance
+   xdotool geometry has always carried), fresh geometry re-read
+   immediately before the click (a move of more than 8 px since the
+   check means no click from stale coordinates), stacking check on
+   the exact point (`_find_coverer`, see below), `windowraise`,
+   then a real mouse click (`xdotool mousemove --sync` + `click 1`,
+   not a synthetic window event, not Enter) at window origin + the
+   fractional offset (122/1120, 584/976). The pointer position is
+   saved first and restored after. The click never activates the
+   window: a real-pointer click lands on whatever window is under
+   the pointer whether it is focused or not, and focuses it as a
+   side effect, so `windowraise` (restack only, no focus request,
+   no attention bell) is all the preparation a click needs — and
+   KWin refuses `windowactivate` while the user is busy, which was
+   the dozens-of-seconds wait the old flow spent on activation.
+   The shared cross-account spacing stamp applies before this click
+   (see below). If the window is already past the login size when
+   first seen, the sequence resolves as `launched` with no click.
+2. **First 2FA click**: at `GW2_2FA_DISMISS_DELAY_SECS` (default
+   3 s) after the LOG IN click, click the two-factor prompt's
+   REMIND ME LATER button once, unconditionally — no verify, no
+   probe gating — through the same shared click primitive
+   (`_click_at`): `windowraise`, stacking check, real mouse click,
+   pointer save/restore. No login-size gate (the window is the
+   same 1120x976 window, or already past it). The position is
+   `two_fa_click_point` (window origin + offset, scaled by live
+   height / 584 on both axes — never a width fraction of the live
+   window, because the capture's right edge is unclear from
+   transparency and the button is anchored to the left side).
+   `GW2_DISMISS_2FA_PROMPT` off, or an unconfigured offset, skips
+   both 2FA clicks (logged once) and the sequence proceeds to the
+   main-window check.
+3. **Autoplay wait**: for `GW2_2FA_AUTOPLAY_WAIT_SECS` (default
+   5 s) after the first 2FA click, watch for the main window — a
+   window for this account (same hunt pattern + cmdline ancestry)
+   whose size is NOT the login size. If it appears, the sequence
+   resolves as `launched`. The login transition can take up to 5 s,
+   so the first 2FA click may land during it; the second click is
+   the safety net for that.
+4. **Second 2FA click**: if the main window has not appeared, click
+   the two-factor button once more (same primitive, same offset),
+   then wait up to `GW2_LOGIN_FINAL_WAIT_SECS` (default 10 s) for
+   the main window.
+5. **Resolution**: main window detected → `launched`; no main
+   window after the sequence (bounded at click + delay + autoplay
+   + final, 18 s with defaults) → `failed: no main window after
+   login sequence`, logged as a failure. Either way the status file
+   is written exactly once and the queue gate releases. A click
+   whose target is covered by another window is skipped, not
+   forced — the sequence continues and the final check decides.
 
-The state machine (`LoginClickState`, one per launch attempt):
+The shared click primitive (`_click_at`, in `login_click.py`,
+used by both `click_login_button` and `click_2fa_button`):
+fresh geometry, size gate where applicable (login-size gate ONLY
+for the LOG IN click), `windowraise`, stacking check, pointer
+save/restore, real mouse click. The stacking check (`_find_coverer`)
+reads the root window's `_NET_CLIENT_LIST_STACKING` (EWMH,
+bottom-to-top) immediately before the click and walks down from
+the top to the game window; the first window above the game window
+whose rectangle contains the point is the coverer: no click
+happens, and the log names it. Minimized windows
+(`_NET_WM_STATE_HIDDEN`) and windows on another virtual desktop
+cannot cover the point and are skipped; sticky windows
+(`_NET_WM_DESKTOP` 0xFFFFFFFF, on all desktops) count. The check
+fails open by design — an unreadable stacking list, a game window
+absent from it, or unreadable per-window state all mean "no coverer
+found" and the click proceeds as before, with nothing extra logged.
+**Limit**: native Wayland windows do not appear in X11's stacking
+list, so a Wayland window covering the button cannot be detected
+this way; the raise and the later clicks still bound that case.
 
-* **Deadline**: 120 s, counted from when the window first becomes
-  active, not from first sighting — an activation refused while
-  the user is busy does not burn the deadline. A window that never
-  becomes active never expires.
-* **Retry interval**: attempts at most every
-  `GW2_LOGIN_CLICK_RETRY_SECS` (default 5 s), which gates clicks
-  and "not yet" waits alike. The state takes the configured value
-  from the launcher; missing / unparsable / < 1 s falls back to 5 s.
-* **Click budget**: a click that leaves the window at the login size
-  counts against 3 clicks per launch; when they are spent, or the
-  deadline passes, the launch gives up and logs why — the account
-  just waits at the login screen, as it does today. A missed click
-  is benign; a wrong click is never attempted: the size gate, the
-  active check, the fresh-geometry re-read, and the stacking check
-  all have to pass first.
 * **Cross-account spacing**: a cheap backstop against ArenaNet's
   per-IP login throttle. The serialized queue already spaces clicks
   by the launch duration; in addition, each supervisor waits until
   `GW2_LOGIN_CLICK_SPACING_SECS` (default 3 s) have passed since
   the last recorded LOG IN click across accounts (shared stamp
   `<runtime>/.last-login-click`, wall clock) before clicking, and
-  records its own click afterwards. It is deliberately NOT
-  `GW2_LOGIN_CLICK_RETRY_SECS` (the per-launch retry interval).
+  records its own click afterwards.
 * **Logging**: every click is logged; "not yet" reasons log only
   when the reason changes, so the per-account log stays terse.
   Supervisor messages — including the auto-click lines — go to the
@@ -357,35 +370,10 @@ The state machine (`LoginClickState`, one per launch attempt):
   "2FA dismiss…"), and re-reads from 0 when the file shrinks (the
   supervisor restarts the log per launch attempt), so each line is
   mirrored exactly once and no game/Proton output ever reaches the
-  GUI log. A give-up carries its reason in the login-status file,
-  so the Event log reads "gave-up: click budget spent, 3 missed
-  clicks" instead of just "gave-up".
+  GUI log. A failure carries its reason in the login-status file,
+  so the Event log reads "failed: no main window after login
+  sequence" instead of just "failed".
 
-**2FA dismiss** (`dismiss_2fa_prompt`, same module): after a
-verified LOG IN click the game shows a two-factor signup prompt
-with a REMIND ME LATER button. When `GW2_DISMISS_2FA_PROMPT` is on
-(default) and the button offset is configured
-(`GW2_2FA_BUTTON_OFFSET_FRAC`, the button centre as "x,y" fractions
-of the 1204x584 reference capture it was measured from: 0.212,0.591,
-i.e. (255, 345) px in that capture), the supervisor waits
-`GW2_2FA_DISMISS_DELAY_SECS` (default 1 s) and takes one click at
-the anchored point (`two_fa_click_point`: window origin + offset,
-scaled by live height / 584 on both axes — never a width fraction
-of the live window, because the capture's right edge is unclear
-from transparency and the button is anchored to the left side),
-with the same activation step, fresh geometry, stacking check, and
-pointer save/restore as the login click. No login-size gate (the
-post-login window is the game window at character select), no
-verification, no retry. The delay is short on purpose: the prompt
-is part of the READY screen, whose auto-play fires ~5 s after the
-screen appears — and the verified LOG IN click IS that screen
-appearing — so the wait must stay inside that window (range 0-5 s).
-The "clicked" status is written BEFORE the dismiss runs, so it
-never holds the queue gate, and it runs at most once per launch
-attempt. An empty offset still disables the dismiss — the
-supervisor logs "2FA dismiss disabled: button offset not
-configured" once per launch and clicks nothing, because a guessed
-position could land on a character slot.
 
 ## Single instance
 
