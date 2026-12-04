@@ -97,20 +97,10 @@ class GW2Launcher:
         self.grid_ar = str(config.get('GW2_GRID_AR') or "16:9")
         self.auto_click_login = bool(config.get('GW2_AUTO_CLICK_LOGIN', False))
         try:
-            secs = int(config.get('GW2_LOGIN_CLICK_RETRY_SECS', 5))
-            self.login_click_retry_secs = secs if secs >= 1 else 5
-        except (TypeError, ValueError):
-            self.login_click_retry_secs = 5
-        try:
             secs = float(config.get('GW2_HUNT_POLL_SECS', 2))
             self.hunt_poll_secs = secs if secs >= 0.5 else 2
         except (TypeError, ValueError):
             self.hunt_poll_secs = 2
-        try:
-            secs = int(config.get('GW2_ACTIVATION_RETRY_SECS', 15))
-            self.activation_retry_secs = secs if secs >= 1 else 15
-        except (TypeError, ValueError):
-            self.activation_retry_secs = 15
         try:
             secs = float(config.get('GW2_LOGIN_GATE_TIMEOUT_SECS', 90))
             self.login_gate_timeout_secs = secs if secs >= 1 else 90
@@ -122,12 +112,29 @@ class GW2Launcher:
         except (TypeError, ValueError):
             self.login_click_spacing_secs = 3.0
         try:
-            secs = float(config.get('GW2_2FA_DISMISS_DELAY_SECS', 1))
-            # Range 0-5 s: the READY screen's auto-play fires ~5 s
-            # after it appears, so a longer wait would miss it.
-            self.two_fa_dismiss_delay_secs = secs if 0 <= secs <= 5 else 1
+            secs = float(config.get('GW2_2FA_DISMISS_DELAY_SECS', 3))
+            # Range 0-5 s: the login transition takes instant to 5 s,
+            # so the first 2FA click can land during it — the second
+            # click is the safety net for that.
+            self.two_fa_dismiss_delay_secs = secs if 0 <= secs <= 5 else 3
         except (TypeError, ValueError):
-            self.two_fa_dismiss_delay_secs = 1
+            self.two_fa_dismiss_delay_secs = 3
+        try:
+            secs = float(config.get('GW2_2FA_AUTOPLAY_WAIT_SECS', 5))
+            # Range 0-60 s: wait after the first 2FA click for the
+            # main window (the READY screen's auto-play timer is
+            # ~5 s); if the window is still there, the 2FA button
+            # is clicked again.
+            self.two_fa_autoplay_wait_secs = secs if 0 <= secs <= 60 else 5
+        except (TypeError, ValueError):
+            self.two_fa_autoplay_wait_secs = 5
+        try:
+            secs = float(config.get('GW2_LOGIN_FINAL_WAIT_SECS', 10))
+            # Range 0-60 s: wait after the second 2FA click for the
+            # main window before logging a failure.
+            self.login_final_wait_secs = secs if 0 <= secs <= 60 else 10
+        except (TypeError, ValueError):
+            self.login_final_wait_secs = 10
         # 2FA dismiss: the flag alone does not enable it — the button
         # offset must also be configured (None = unmeasured, disabled).
         # The value may arrive as a raw "x,y" string or as the tuple

@@ -11,18 +11,21 @@ tripping ArenaNet's per-IP throttle). The gate serializes starts
 on login resolution instead of slot availability:
 
 * The supervisor writes <runtime_dir>/<name>.login-status exactly
-  once per run, when its login phase resolves — "clicked" (the LOG
-  IN click was verified), "gave-up" (retry budget spent or deadline
-  expired), "disabled" (auto-click off; the window was placed),
-  "exited" (the game exited before the click resolved),
-  "window-never-found" (the game exited without any window), or
-  "error" (setup failed before the game started). The file carries
-  an optional second line with the reason — why a launch gave up
-  ("click budget spent, 3 missed clicks", "120s deadline expired")
-  or the game exit code ("game exited (rc=1)") — so the GUI log can
-  say more than just the outcome. The queue reads the outcome from
-  the first line and the reason from the second; a file with only
-  the outcome (the old format) still parses.
+  once per run, when its login phase resolves — "launched" (the main
+  window appeared after the login sequence), "failed" (the sequence
+  ran out with no main window), "disabled" (auto-click off; the
+  window was placed), "exited" (the game exited before the sequence
+  resolved), "window-never-found" (the game exited without any
+  window), or "error" (setup failed before the game started).
+  "clicked" and "gave-up" are legacy outcomes from the old
+  verify-and-retry click flow — nothing writes them anymore, but a
+  stale file holding one still parses, so the gate is not wedged by
+  it. The file carries an optional second line with the reason — why
+  a sequence failed ("no main window after login sequence") or the
+  game exit code ("game exited (rc=1)") — so the GUI log can say
+  more than just the outcome. The queue reads the outcome from the
+  first line and the reason from the second; a file with only the
+  outcome (the old format) still parses.
 * The queue worker waits for that file before starting the next
   supervisor, with a timeout (LOGIN_GATE_TIMEOUT_SECS) so a dead
   window can never wedge the queue; a supervisor process exiting
@@ -42,6 +45,8 @@ from pathlib import Path
 from .safety import validate_account_name
 
 LOGIN_STATUS_OUTCOMES = (
+    "launched",
+    "failed",
     "clicked",
     "gave-up",
     "disabled",

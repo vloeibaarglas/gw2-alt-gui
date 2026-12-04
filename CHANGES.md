@@ -15,6 +15,64 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## Click without activating: straight-line auto-click sequence
+
+The auto-click is now a straight-line sequence, run by a
+`LoginSequence` stepped by the supervisor's hunt loop — no
+activation, no verification, no retry budget, no deadline. Login
+and the two-factor prompt are the same 1120x976 window, so size can
+never verify the LOG IN click; activation was the cause of the
+dozens-of-seconds waits (KWin refuses `windowactivate` while the
+user is busy), so it is gone from the auto-click path entirely.
+
+The sequence: hunt finds the account's window at the login size
+(1120x976, ±8 px) → rename + place it (launch-behind, once per
+attempt) → click LOG IN once at the geometric location (122/1120,
+584/976), after the shared 3 s cross-account spacing stamp →
+wait `GW2_2FA_DISMISS_DELAY_SECS` (default now 3 s, was 1 s) →
+click the two-factor button (REMIND ME LATER, `two_fa_click_point`,
+height-scaled) once, unconditionally → wait
+`GW2_2FA_AUTOPLAY_WAIT_SECS` (new option, default 5 s) for the main
+window → if it has not appeared, click the two-factor button once
+more → wait up to `GW2_LOGIN_FINAL_WAIT_SECS` (new option, default
+10 s). "Main window" is a window for this account (same hunt
+pattern + cmdline ancestry) whose size is NOT the login size.
+Main window detected → login phase resolves as `launched`; no main
+window after the sequence (bounded at 18 s with defaults) → a
+failure is logged and the phase resolves as `failed: no main window
+after login sequence`. Either way the status file is written exactly
+once and the queue gate releases; a game process exiting aborts the
+sequence promptly.
+
+Both clicks share one primitive (`_click_at`): fresh geometry,
+`windowraise` (restack only — never `windowactivate`), stacking
+check (`_find_coverer`, which names the coverer and skips the click
+rather than forcing it), pointer save/restore, real mouse click.
+`GW2_DISMISS_2FA_PROMPT` is the kill-switch for both two-factor
+clicks; an unconfigured offset skips them too (logged once). The
+first two-factor click at 3 s may land during a slow login
+transition (up to 5 s) — the second click is the safety net for
+that. If the first click on a just-raised window is swallowed by
+the window manager for focusing, the sequence's later clicks may be
+the ones that land; only a live run settles that.
+
+Removed: `attempt_login_click`, `_ensure_active`,
+`get_active_window`, `_verify_left_login_size`,
+`LoginClickState`, `maybe_click_login`, `dismiss_2fa_prompt`,
+`_window_exists`, the activation rate-limit state
+(`can_activate` / `note_activate` / `last_activate_mono`), the
+3-clicks-per-launch budget, and the 120 s deadline — and the
+now-dead config `GW2_ACTIVATION_RETRY_SECS` and
+`GW2_LOGIN_CLICK_RETRY_SECS` (defaults, load_config parsing,
+Settings-dialog rows, README/ARCHITECTURE rows). An existing
+config.sh keeps stale lines for the removed options; they are
+inert. Kept deliberately: `windows.py: activate_window`
+(user-initiated double-click bring-forward), the drift watcher,
+rename/placement launch-behind, the queue gate, the spacing stamp,
+and GUI log tailing. `clicked` / `gave-up` remain in
+`login_status.py` as legacy outcomes only — a stale file holding
+one still parses; nothing writes them anymore.
+
 ## da1a27e — Click events in the GUI log, configurable timings, and the 2FA dismiss (2026-12-03)
 
 Three things, one branch. (1) Clicking is now visible in the GUI

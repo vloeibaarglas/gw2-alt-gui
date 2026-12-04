@@ -90,30 +90,57 @@ def test_ensure_config_complete_keeps_existing_values(tmp_path, monkeypatch):
     assert 'export GW2_MAX_CLIENTS="2"' in cfg.read_text()
 
 
-def test_login_click_retry_option_present(tmp_path, monkeypatch):
-    # GW2_LOGIN_CLICK_RETRY_SECS is a known option: it gets
-    # auto-appended to an old config.sh and appears in the Settings
-    # dialog as an int (seconds between auto-click attempts).
+def test_removed_click_options_are_gone(tmp_path, monkeypatch):
+    # GW2_LOGIN_CLICK_RETRY_SECS and GW2_ACTIVATION_RETRY_SECS
+    # belonged to the old activation + retry flow, which the
+    # straight-line sequence replaced: they are in no list anymore,
+    # so an old config.sh carrying them is inert (load_config never
+    # reads them, the dialog never shows them).
     from gw2_alt_gui.config import SETTINGS_OPTIONS
 
     names = [name for name, _ in CONFIG_DEFAULTS]
-    assert "GW2_LOGIN_CLICK_RETRY_SECS" in names
-    assert "GW2_LOGIN_CLICK_RETRY_SECS" in config_mod.CONFIG_TAIL_NAMES
-    assert 'export GW2_LOGIN_CLICK_RETRY_SECS="5"' in _config_tail_lines()
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" not in names
+    assert "GW2_ACTIVATION_RETRY_SECS" not in names
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" not in config_mod.CONFIG_TAIL_NAMES
+    assert "GW2_ACTIVATION_RETRY_SECS" not in config_mod.CONFIG_TAIL_NAMES
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" not in _config_tail_lines()
+    assert "GW2_ACTIVATION_RETRY_SECS" not in _config_tail_lines()
     by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
-    opt = by_name["GW2_LOGIN_CLICK_RETRY_SECS"]
-    assert opt["kind"] == "int"
-    assert opt["default"] == "5"
-    assert opt["min"] == 1
+    assert "GW2_LOGIN_CLICK_RETRY_SECS" not in by_name
+    assert "GW2_ACTIVATION_RETRY_SECS" not in by_name
+
+
+def test_sequence_wait_options_present(tmp_path, monkeypatch):
+    # GW2_2FA_AUTOPLAY_WAIT_SECS and GW2_LOGIN_FINAL_WAIT_SECS are
+    # known options: they get auto-appended to an old config.sh and
+    # appear in the Settings dialog as floats.
+    from gw2_alt_gui.config import SETTINGS_OPTIONS
+
+    names = [name for name, _ in CONFIG_DEFAULTS]
+    assert "GW2_2FA_AUTOPLAY_WAIT_SECS" in names
+    assert "GW2_LOGIN_FINAL_WAIT_SECS" in names
+    assert "GW2_2FA_AUTOPLAY_WAIT_SECS" in config_mod.CONFIG_TAIL_NAMES
+    assert "GW2_LOGIN_FINAL_WAIT_SECS" in config_mod.CONFIG_TAIL_NAMES
+    assert 'export GW2_2FA_AUTOPLAY_WAIT_SECS="5"' in _config_tail_lines()
+    assert 'export GW2_LOGIN_FINAL_WAIT_SECS="10"' in _config_tail_lines()
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    for opt_name, default in (("GW2_2FA_AUTOPLAY_WAIT_SECS", "5"),
+                              ("GW2_LOGIN_FINAL_WAIT_SECS", "10")):
+        opt = by_name[opt_name]
+        assert opt["kind"] == "float"
+        assert opt["default"] == default
+        assert opt["min"] == 0
     cfg = tmp_path / "config.sh"
     cfg.write_text('export GW2_BASE_WINEPREFIX="/some/prefix"\n')
     monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
     added = ensure_config_complete()
-    assert "GW2_LOGIN_CLICK_RETRY_SECS" in added
-    assert 'export GW2_LOGIN_CLICK_RETRY_SECS="5"' in cfg.read_text()
+    assert "GW2_2FA_AUTOPLAY_WAIT_SECS" in added
+    assert "GW2_LOGIN_FINAL_WAIT_SECS" in added
+    assert 'export GW2_2FA_AUTOPLAY_WAIT_SECS="5"' in cfg.read_text()
+    assert 'export GW2_LOGIN_FINAL_WAIT_SECS="10"' in cfg.read_text()
 
 
-def test_load_config_parses_retry(tmp_path, monkeypatch):
+def test_load_config_parses_sequence_waits(tmp_path, monkeypatch):
     from gw2_alt_gui.config import load_config
 
     def _write(value_line):
@@ -121,15 +148,25 @@ def test_load_config_parses_retry(tmp_path, monkeypatch):
         cfg.write_text(
             'export GW2_BASE_WINEPREFIX="/some/prefix"\n' + value_line)
         monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
-        return load_config()["GW2_LOGIN_CLICK_RETRY_SECS"]
+        return load_config()
 
-    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="5"\n') == 5
-    # Unparsable, zero, and negative values all fall back to 5 s.
-    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="bogus"\n') == 5
-    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="0"\n') == 5
-    assert _write('export GW2_LOGIN_CLICK_RETRY_SECS="-3"\n') == 5
-    # Absent entirely: the default.
-    assert _write('') == 5
+    config = _write('export GW2_2FA_AUTOPLAY_WAIT_SECS="7.5"\n'
+                    'export GW2_LOGIN_FINAL_WAIT_SECS="12"\n')
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 7.5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 12
+    # Unparsable and out-of-range values fall back to the defaults.
+    config = _write('export GW2_2FA_AUTOPLAY_WAIT_SECS="bogus"\n'
+                    'export GW2_LOGIN_FINAL_WAIT_SECS="61"\n')
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 10
+    config = _write('export GW2_2FA_AUTOPLAY_WAIT_SECS="-1"\n'
+                    'export GW2_LOGIN_FINAL_WAIT_SECS="bogus"\n')
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 10
+    # Absent entirely: the defaults.
+    config = _write('')
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 10
 
 
 def test_auto_click_login_options_present(tmp_path, monkeypatch):
@@ -483,10 +520,11 @@ from gw2_alt_gui.config import _parse_offset_frac
 def test_new_timing_defaults_in_config_defaults():
     by_name = dict(CONFIG_DEFAULTS)
     assert by_name["GW2_HUNT_POLL_SECS"] == '"2"'
-    assert by_name["GW2_ACTIVATION_RETRY_SECS"] == '"15"'
     assert by_name["GW2_LOGIN_GATE_TIMEOUT_SECS"] == '"90"'
     assert by_name["GW2_LOGIN_CLICK_SPACING_SECS"] == '"3"'
-    assert by_name["GW2_2FA_DISMISS_DELAY_SECS"] == '"1"'
+    assert by_name["GW2_2FA_DISMISS_DELAY_SECS"] == '"3"'
+    assert by_name["GW2_2FA_AUTOPLAY_WAIT_SECS"] == '"5"'
+    assert by_name["GW2_LOGIN_FINAL_WAIT_SECS"] == '"10"'
     # Measured from Jerry's full READY screenshot (1204x584).
     assert by_name["GW2_2FA_BUTTON_OFFSET_FRAC"] == '"0.212,0.591"'
     assert by_name["GW2_DISMISS_2FA_PROMPT"] == '"1"'
@@ -504,10 +542,11 @@ def _load_config_with(tmp_path, monkeypatch, lines):
 def test_load_config_new_timing_defaults(tmp_path, monkeypatch):
     config = _load_config_with(tmp_path, monkeypatch, "")
     assert config["GW2_HUNT_POLL_SECS"] == 2
-    assert config["GW2_ACTIVATION_RETRY_SECS"] == 15
     assert config["GW2_LOGIN_GATE_TIMEOUT_SECS"] == 90
     assert config["GW2_LOGIN_CLICK_SPACING_SECS"] == 3.0
-    assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 1
+    assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 3
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 10
     assert config["GW2_2FA_BUTTON_OFFSET_FRAC"] == (0.212, 0.591)
     assert config["GW2_DISMISS_2FA_PROMPT"] is True
 
@@ -515,17 +554,19 @@ def test_load_config_new_timing_defaults(tmp_path, monkeypatch):
 def test_load_config_new_timing_values(tmp_path, monkeypatch):
     config = _load_config_with(tmp_path, monkeypatch,
         'export GW2_HUNT_POLL_SECS="1.5"\n'
-        'export GW2_ACTIVATION_RETRY_SECS="20"\n'
         'export GW2_LOGIN_GATE_TIMEOUT_SECS="120"\n'
         'export GW2_LOGIN_CLICK_SPACING_SECS="1.5"\n'
         'export GW2_2FA_DISMISS_DELAY_SECS="2"\n'
+        'export GW2_2FA_AUTOPLAY_WAIT_SECS="7.5"\n'
+        'export GW2_LOGIN_FINAL_WAIT_SECS="12"\n'
         'export GW2_2FA_BUTTON_OFFSET_FRAC="0.5,0.75"\n'
         'export GW2_DISMISS_2FA_PROMPT="0"\n')
     assert config["GW2_HUNT_POLL_SECS"] == 1.5
-    assert config["GW2_ACTIVATION_RETRY_SECS"] == 20
     assert config["GW2_LOGIN_GATE_TIMEOUT_SECS"] == 120
     assert config["GW2_LOGIN_CLICK_SPACING_SECS"] == 1.5
     assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 2
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 7.5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 12
     assert config["GW2_2FA_BUTTON_OFFSET_FRAC"] == (0.5, 0.75)
     assert config["GW2_DISMISS_2FA_PROMPT"] is False
 
@@ -533,16 +574,18 @@ def test_load_config_new_timing_values(tmp_path, monkeypatch):
 def test_load_config_new_timing_fallbacks(tmp_path, monkeypatch):
     config = _load_config_with(tmp_path, monkeypatch,
         'export GW2_HUNT_POLL_SECS="bogus"\n'
-        'export GW2_ACTIVATION_RETRY_SECS="0"\n'
         'export GW2_LOGIN_GATE_TIMEOUT_SECS="-3"\n'
         'export GW2_LOGIN_CLICK_SPACING_SECS="-1"\n'
         'export GW2_2FA_DISMISS_DELAY_SECS="bogus"\n'
+        'export GW2_2FA_AUTOPLAY_WAIT_SECS="bogus"\n'
+        'export GW2_LOGIN_FINAL_WAIT_SECS="61"\n'
         'export GW2_2FA_BUTTON_OFFSET_FRAC="not-a-pair"\n')
     assert config["GW2_HUNT_POLL_SECS"] == 2
-    assert config["GW2_ACTIVATION_RETRY_SECS"] == 15
     assert config["GW2_LOGIN_GATE_TIMEOUT_SECS"] == 90
     assert config["GW2_LOGIN_CLICK_SPACING_SECS"] == 3.0
-    assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 1
+    assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 3
+    assert config["GW2_2FA_AUTOPLAY_WAIT_SECS"] == 5
+    assert config["GW2_LOGIN_FINAL_WAIT_SECS"] == 10
     # A bogus offset disables the dismiss rather than clicking a guess.
     assert config["GW2_2FA_BUTTON_OFFSET_FRAC"] is None
 
@@ -571,12 +614,12 @@ def test_parse_offset_frac():
 
 
 def test_load_config_2fa_delay_range(tmp_path, monkeypatch):
-    # The delay must stay inside the READY screen's ~5 s auto-play
-    # window: above 5 s or below 0 falls back to the 1 s default,
-    # while 0 itself is a valid (no-wait) value.
+    # The delay must stay inside the login transition's 0-5 s window:
+    # above 5 s or below 0 falls back to the 3 s default, while 0
+    # itself is a valid (no-wait) value.
     config = _load_config_with(tmp_path, monkeypatch,
         'export GW2_2FA_DISMISS_DELAY_SECS="8"\n')
-    assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 1
+    assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 3
     config = _load_config_with(tmp_path, monkeypatch,
         'export GW2_2FA_DISMISS_DELAY_SECS="0"\n')
     assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 0
