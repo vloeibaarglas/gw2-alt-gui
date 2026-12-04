@@ -15,7 +15,7 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
-## Readiness-gated launch queue (Gw2Launcher's mechanism, ported)
+## 34e406a — Readiness-gated launch queue (Gw2Launcher's mechanism, ported) (2026-12-03)
 
 Launches are now strictly sequential on login readiness, not just
 slot availability. The queue worker waits for the previously started
