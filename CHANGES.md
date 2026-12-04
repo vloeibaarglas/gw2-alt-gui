@@ -15,7 +15,7 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
-## Click events in the GUI log, configurable timings, and the 2FA dismiss
+## da1a27e — Click events in the GUI log, configurable timings, and the 2FA dismiss (2026-12-03)
 
 Three things, one branch. (1) Clicking is now visible in the GUI
 Event log: the status poll tails each running account's
