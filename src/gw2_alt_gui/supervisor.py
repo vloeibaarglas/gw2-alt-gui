@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 
+from .config import load_settings
 from .constants import DEBUG
 from .launcher import GW2Launcher
 from .login_click import (
@@ -18,10 +19,22 @@ from .login_click import (
     auto_click_config,
     maybe_click_login,
 )
-from .placement import apply_stored_placement
+from .login_status import (
+    clear_login_status,
+    write_login_status,
+)
+from .placement import (
+    PlacementDriftWatcher,
+    apply_stored_placement,
+    get_window_placement,
+)
 from .proc import check_output_cmd, popen_cmd, run_cmd
 from .safety import validate_account_name
 from .tracking import record_last_launched
+
+# Seconds between hunt-loop iterations. A module constant (not a
+# local) so tests can drive the loop without waiting 5 s per pass.
+HUNT_POLL_SECS = 5
 
 
 class _SupervisorShutdown(Exception):
@@ -100,6 +113,38 @@ def _window_search_pattern(name):
     return f"^Guild Wars 2( - {re.escape(name)})?$"
 
 
+def _prepare_window(launcher, name, win_id, sup_log):
+    """Launch-behind preparation, done only when a click attempt is
+    actually due (or the feature is off): rename the window to
+    "Guild Wars 2 - <name>", confirm the rename and record the
+    launch, and apply the stored placement. Returns True when a
+    placement was applied, so the caller can start drift correction.
+
+    Renaming/placing on first sighting used to yank the window while
+    the user was busy and while other accounts were still launching;
+    the window is now only touched when the supervisor is about to
+    click it. The hunt itself still starts at launch — finding the
+    window early is fine; touching it early is what changed.
+    """
+    run_cmd(["xdotool", "set_window", "--name", f"Guild Wars 2 - {name}", win_id])
+
+    # "Launched" is confirmed only now: the renamed window must be
+    # found alive via xdotool search. A bare "Guild Wars 2"
+    # login-screen window, a spawned-but-windowless process, or a
+    # launch whose window never appears does NOT count.
+    try:
+        renamed = check_output_cmd(
+            ["xdotool", "search", "--name",
+             f"^Guild Wars 2 - {re.escape(name)}$"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        renamed = ""
+    if win_id in renamed.splitlines():
+        record_last_launched(launcher.runtime_dir, name)
+
+    return apply_stored_placement(name, win_id)
+
+
 def supervisor_main(name, config_data):
     """
     This function runs in a separate process detached from the GUI.
@@ -159,6 +204,25 @@ def supervisor_main(name, config_data):
             pass
     atexit.register(cleanup)
 
+    # Login-gate status (see login_status.py): the queue waits for
+    # <name>.login-status before starting the next account. Written
+    # exactly once per supervisor run — on click resolution, on game
+    # exit before resolution, or on setup failure — so the gate can
+    # never wedge the queue. A stale file from an earlier run is
+    # cleared here (the queue clears it before spawning too), so it
+    # cannot satisfy the gate early. The queue's process-exit watch
+    # and gate timeout are the backstops if this write ever fails.
+    _status_written = False
+
+    def write_status(outcome):
+        nonlocal _status_written
+        if _status_written:
+            return
+        _status_written = True
+        write_login_status(launcher.runtime_dir, name, outcome)
+
+    clear_login_status(launcher.runtime_dir, name)
+
     try:
         launcher.check_reqs()
         launcher.setup_dirs()
@@ -217,10 +281,11 @@ def supervisor_main(name, config_data):
             # just idles (sleep + proc check) until the game exits.
             target_pid = str(proc.pid)
 
-            sleep_secs = 5
-            placement_applied = False
+            sleep_secs = HUNT_POLL_SECS
+            window_prepared = False
             window_seen = False
             work_done = False
+            drift_watcher = None
             logged_skip_patcher = False
             logged_skip_ancestry = False
             login_click_state = None
@@ -300,6 +365,7 @@ def supervisor_main(name, config_data):
                             continue
 
                     if win_id and game_pid:
+                        now = time.monotonic()
                         if not window_seen:
                             # First sighting this attempt: log it, and
                             # start the click clock. A window found
@@ -312,64 +378,81 @@ def supervisor_main(name, config_data):
                             sup_log(f"Found game window {win_id} for {name}.")
                             if auto_click_ok:
                                 login_click_state = LoginClickState(
-                                    time.monotonic() + LOGIN_CLICK_TIMEOUT_SECS,
+                                    now + LOGIN_CLICK_TIMEOUT_SECS,
                                     retry_interval_secs=getattr(
                                         launcher, "login_click_retry_secs",
                                         LOGIN_CLICK_MIN_INTERVAL_SECS))
+                            else:
+                                # Feature off: nothing to wait for —
+                                # prepare the window now, as before,
+                                # and the login phase is resolved.
+                                _prepare_window(launcher, name, win_id,
+                                                sup_log)
+                                window_prepared = True
+                                write_status("disabled")
+                                work_done = True
                         pid_file.write_text(game_pid)
 
-                        # Rename Window
-                        run_cmd(["xdotool", "set_window", "--name", f"Guild Wars 2 - {name}", win_id])
-
-                        # "Launched" is confirmed only now: the renamed
-                        # window must be found alive via xdotool search.
-                        # A bare "Guild Wars 2" login-screen window, a
-                        # spawned-but-windowless process, or a launch
-                        # whose window never appears does NOT count.
-                        try:
-                            renamed = check_output_cmd(
-                                ["xdotool", "search", "--name",
-                                 f"^Guild Wars 2 - {re.escape(name)}$"],
-                                text=True, stderr=subprocess.DEVNULL).strip()
-                        except subprocess.CalledProcessError:
-                            renamed = ""
-                        except Exception:
-                            renamed = ""
-                        if win_id in renamed.splitlines():
-                            record_last_launched(launcher.runtime_dir, name)
-
-                        # Per-account placement, once per launch attempt:
-                        # move/resize to the stored geometry. Windowed mode
-                        # only — a fullscreen game ignores the move. Grid
-                        # Layout later overrides this until the next launch,
-                        # so the two never fight (no re-apply in this loop).
-                        if not placement_applied:
-                            placement_applied = True
-                            apply_stored_placement(name, win_id)
-
-                        # Auto-click LOG IN, once per launch attempt:
-                        # only after the rename + placement (placement
-                        # moves/resizes the window, so coordinates come
-                        # from geometry read after that), and only when
-                        # the window is the 1120x976 login window —
-                        # the click is window origin + a measured
-                        # fixed offset, no screenshot or template.
-                        # A miss just leaves the login screen as-is.
-                        # sup_log: supervisor lines go to the terminal
-                        # AND the per-account log file (the GUI Log
-                        # window only sees GUI-process events, so it
-                        # cannot show these — that is expected).
-                        maybe_click_login(login_click_state, win_id,
-                                          name, time.monotonic(),
-                                          log=sup_log)
-                        # Window work is finished once rename +
-                        # placement are done and the click is done or
-                        # given up (or the feature is off): idle until
-                        # the game exits instead of re-checking every
-                        # 5 s.
-                        if placement_applied and (login_click_state is None
-                                                  or login_click_state.done):
-                            work_done = True
+                        if not work_done and login_click_state is not None:
+                            # Launch-behind: the window is only touched
+                            # when a click attempt is actually due —
+                            # not on first sighting. Renaming/placing
+                            # on sighting yanked the window while the
+                            # user was busy and while other accounts
+                            # were still launching.
+                            if login_click_state.should_attempt(now):
+                                if not window_prepared:
+                                    placed = _prepare_window(
+                                        launcher, name, win_id, sup_log)
+                                    window_prepared = True
+                                    if placed:
+                                        # Drift correction for the
+                                        # placement just applied (see
+                                        # PlacementDriftWatcher): the
+                                        # target is the stored
+                                        # placement just applied.
+                                        settings_geom = get_window_placement(
+                                            load_settings(), name)
+                                        if settings_geom is not None:
+                                            drift_watcher = PlacementDriftWatcher(
+                                                win_id, settings_geom)
+                                # Auto-click LOG IN, once per launch attempt:
+                                # only after the rename + placement (placement
+                                # moves/resizes the window, so coordinates come
+                                # from geometry read after that), and only when
+                                # the window is the 1120x976 login window —
+                                # the click is window origin + a measured
+                                # fixed offset, no screenshot or template.
+                                # A miss just leaves the login screen as-is.
+                                # sup_log: supervisor lines go to the terminal
+                                # AND the per-account log file (the GUI Log
+                                # window only sees GUI-process events, so it
+                                # cannot show these — that is expected).
+                                maybe_click_login(
+                                    login_click_state, win_id, name, now,
+                                    log=sup_log,
+                                    spacing_dir=launcher.runtime_dir)
+                            if drift_watcher is not None:
+                                outcome = drift_watcher.poll()
+                                if outcome == "aborted":
+                                    sup_log(
+                                        f"Window placement drift correction "
+                                        f"stopped for {name}: the window "
+                                        "moved unexpectedly (user drag?).")
+                                    drift_watcher = None
+                                elif outcome in ("done", "expired"):
+                                    drift_watcher = None
+                            if login_click_state.done:
+                                # The login phase resolved: release the
+                                # queue gate so the next account can
+                                # start. "clicked" when the click was
+                                # verified, "gave-up" when the budget
+                                # was spent or the deadline expired.
+                                write_status(
+                                    "gave-up"
+                                    if login_click_state.gave_up
+                                    else "clicked")
+                                work_done = True
 
                 except _SupervisorShutdown:
                     raise
@@ -377,6 +460,13 @@ def supervisor_main(name, config_data):
                     pass
 
                 time.sleep(sleep_secs)
+
+            # The game exited before the login phase resolved: release
+            # the queue gate (the queue also watches for the exit, so
+            # this is belt and braces). write_status is exactly-once,
+            # so a resolution written earlier in the loop is kept.
+            write_status("window-never-found" if not window_seen
+                         else "exited")
 
             # Wait for Wine to finish
             rc = proc.wait()
@@ -414,6 +504,7 @@ def supervisor_main(name, config_data):
             return last_rc
     except _SupervisorShutdown as e:
         print(f"Supervisor for {name} shutting down: {e}")
+        write_status("exited")
         return 0
     except Exception as e:
         # A setup failure after a successful mount must unmount before
@@ -422,6 +513,7 @@ def supervisor_main(name, config_data):
             cleanup()
         except Exception:
             pass
+        write_status("error")
         with open(launcher.runtime_dir / f"{name}.err", "w") as f:
             f.write(str(e))
         return 1

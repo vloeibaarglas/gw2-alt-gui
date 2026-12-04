@@ -1,6 +1,7 @@
 """Per-account window placement, stored in settings.json under
 "window_placements" and applied once per launch by the supervisor."""
 import re
+import time
 
 from .config import load_settings
 from .events import log_event
@@ -62,17 +63,25 @@ def parse_window_geometry(output):
     return {"x": geom["x"], "y": geom["y"],
             "width": geom["width"], "height": geom["height"]}
 
+def window_geometry(wid):
+    """Current geometry of window `wid`, or None when xdotool fails.
+    Mirrors login_click._window_geometry (same logic, kept separate:
+    the two modules' tests stub different check_output_cmd
+    namespaces, so one shared helper would break the stubbing)."""
+    try:
+        out = check_output_cmd(["xdotool", "getwindowgeometry", "--shell",
+                                str(wid)], text=True)
+    except Exception:
+        return None
+    return parse_window_geometry(out)
+
+
 def capture_window_geometry(name):
     """Current geometry of the account's running game window, or None."""
     wid = find_account_window(name)
     if not wid:
         return None
-    try:
-        out = check_output_cmd(["xdotool", "getwindowgeometry", "--shell", wid],
-                               text=True)
-    except Exception:
-        return None
-    return parse_window_geometry(out)
+    return window_geometry(wid)
 
 def apply_window_placement(wid, geom):
     """Move/resize the window to the stored geometry."""
@@ -99,3 +108,102 @@ def apply_stored_placement(name, wid=None):
     log_event(f"Applied stored window placement for {name}: "
               f"{geom['width']}x{geom['height']}+{geom['x']}+{geom['y']}")
     return True
+
+
+# Drift correction (BoundsWatcher-style, after Gw2Launcher): the
+# window manager can reposition a window after placement is applied,
+# and a window that moved between the geometry read and the click is
+# a refused attempt. After placement, poll the geometry for up to
+# DRIFT_WATCH_SECS and re-apply the target when it drifted.
+DRIFT_TOLERANCE_PX = 8
+DRIFT_WATCH_SECS = 15
+DRIFT_HOLD_CHECKS = 2
+
+
+def _geoms_close(a, b, tol=DRIFT_TOLERANCE_PX):
+    """True when two geometries agree on x/y/width/height within tol."""
+    return all(abs(a[k] - b[k]) <= tol
+               for k in ("x", "y", "width", "height"))
+
+
+class PlacementDriftWatcher:
+    """Re-apply a stored placement when the window drifts from it.
+
+    Created when the supervisor applies placement; `poll()` is called
+    once per hunt-loop iteration (every ~5 s) while the login phase
+    is unresolved, and stops itself once the geometry holds for
+    DRIFT_HOLD_CHECKS consecutive checks, the DRIFT_WATCH_SECS window
+    passes, or the user clearly drags the window. Only runs during
+    the login phase, so it never fights the user after login.
+
+    A drifted reading that is STABLE (the same geometry as the last
+    reading) is re-applied: the window manager moved it and left it
+    there. A drifted reading that JUMPED since the last reading — a
+    large unexplained move to somewhere that is neither the previous
+    reading nor the target — is treated as the user dragging the
+    window (or the game leaving the login size) and aborts the
+    correction permanently; the watcher never fights the user. The
+    first drifted reading has no previous reading to compare against,
+    so it is re-applied once — a drag in the first seconds after
+    placement costs one re-apply at most, and a drag after the first
+    reading is caught by the jump rule.
+
+    `read_geom` / `apply` are injectable for tests; the defaults are
+    the real xdotool helpers. `poll()` returns "watching", "done",
+    "aborted", or "expired".
+    """
+
+    def __init__(self, wid, target, deadline_secs=DRIFT_WATCH_SECS,
+                 read_geom=None, apply=None, now=None):
+        self.wid = wid
+        self.target = dict(target)
+        self.deadline = ((time.monotonic() if now is None else now)
+                         + deadline_secs)
+        self._read = read_geom if read_geom is not None else window_geometry
+        self._apply = apply if apply is not None else apply_window_placement
+        self.last_geom = None
+        self.holds = 0
+        self.outcome = "watching"
+
+    @property
+    def finished(self):
+        return self.outcome != "watching"
+
+    def poll(self, now=None):
+        """One drift-correction step. Returns the outcome."""
+        if self.finished:
+            return self.outcome
+        now = time.monotonic() if now is None else now
+        if now >= self.deadline:
+            self.outcome = "expired"
+            return self.outcome
+        geom = self._read(self.wid)
+        if geom is None:
+            # Unreadable geometry is not drift: keep watching until
+            # the deadline.
+            return self.outcome
+        if _geoms_close(geom, self.target):
+            self.holds += 1
+            self.last_geom = geom
+            if self.holds >= DRIFT_HOLD_CHECKS:
+                self.outcome = "done"
+            return self.outcome
+        if (self.last_geom is not None
+                and not _geoms_close(geom, self.last_geom)):
+            # Jumped since the last reading to somewhere that is
+            # neither the previous reading nor the target: the user
+            # dragged the window (or the game left the login size).
+            # Stop correcting — never fight the user.
+            self.outcome = "aborted"
+            return self.outcome
+        # Drifted but stable (or the first reading): re-apply the
+        # target. The last reading stays the observed geometry, so a
+        # re-apply that does not stick reads as stable drift again
+        # (re-applied, bounded by the deadline), not as a jump.
+        try:
+            self._apply(self.wid, self.target)
+        except Exception:
+            pass
+        self.last_geom = geom
+        self.holds = 0
+        return self.outcome

@@ -483,7 +483,7 @@ def test_no_template_machinery_left_in_module():
     params = list(inspect.signature(attempt_login_click).parameters)
     assert params == ["wid", "state"]
     params = list(inspect.signature(maybe_click_login).parameters)
-    assert params == ["state", "wid", "name", "now", "log"]
+    assert params == ["state", "wid", "name", "now", "log", "spacing_dir"]
 
 
 # --- maybe_click_login: retries, deadline, give-up ---
@@ -596,3 +596,104 @@ def test_maybe_click_gives_up_after_three_missed_clicks(monkeypatch):
     assert any("still the 1120x976 login window after 3 clicks" in line
                for line in logged)
     assert any("saved login" in line for line in logged)
+
+
+# --- cross-account click spacing ---
+
+from gw2_alt_gui.login_click import (
+    LOGIN_CLICK_SPACING_SECS,
+    record_login_click,
+    wait_login_click_spacing,
+)
+
+
+def test_click_spacing_waits_the_remainder(tmp_path):
+    # Another account clicked 1 s ago: this supervisor waits ~2 s.
+    slept = []
+    record_login_click(tmp_path, now=1000.0)
+    wait_login_click_spacing(tmp_path, now=1001.0, sleep=slept.append)
+    assert len(slept) == 1
+    assert abs(slept[0] - (LOGIN_CLICK_SPACING_SECS - 1.0)) < 1e-9
+
+
+def test_click_spacing_no_wait_when_gap_elapsed(tmp_path):
+    slept = []
+    record_login_click(tmp_path, now=1000.0)
+    wait_login_click_spacing(tmp_path, now=1000.0 + LOGIN_CLICK_SPACING_SECS,
+                             sleep=slept.append)
+    assert slept == []
+
+
+def test_click_spacing_no_wait_without_stamp(tmp_path):
+    slept = []
+    wait_login_click_spacing(tmp_path, now=1000.0, sleep=slept.append)
+    assert slept == []
+
+
+def test_click_spacing_no_wait_when_stamp_is_in_the_future(tmp_path):
+    # A stamp ahead of now (clock change, stale file) never blocks.
+    slept = []
+    record_login_click(tmp_path, now=2000.0)
+    wait_login_click_spacing(tmp_path, now=1000.0, sleep=slept.append)
+    assert slept == []
+
+
+def test_click_spacing_no_wait_when_stamp_unreadable(tmp_path):
+    slept = []
+    (tmp_path / ".last-login-click").write_text("not-a-number\n")
+    wait_login_click_spacing(tmp_path, now=1000.0, sleep=slept.append)
+    assert slept == []
+
+
+def test_click_spacing_no_wait_when_runtime_dir_is_none():
+    # spacing_dir=None (e.g. a direct maybe_click_login caller that
+    # has no runtime dir) skips the spacing entirely.
+    wait_login_click_spacing(None, now=1000.0,
+                             sleep=lambda s: (_ for _ in ()).throw(
+                                 AssertionError("must not sleep")))
+
+
+def test_record_login_click_is_atomic_and_never_raises(tmp_path):
+    record_login_click(tmp_path, now=1000.0)
+    assert (tmp_path / ".last-login-click").read_text().strip() == "1000.0"
+    record_login_click(tmp_path, now=1001.5)
+    assert (tmp_path / ".last-login-click").read_text().strip() == "1001.5"
+    record_login_click(None, now=1001.5)  # no raise
+
+
+def test_maybe_click_login_records_its_click(tmp_path, monkeypatch):
+    # A click through maybe_click_login records the shared stamp, so
+    # the next account's supervisor waits its turn.
+    def fake_attempt(wid, state=None):
+        return True, True, "clicked at (122, 584) [window 1120x976+0+0]"
+
+    monkeypatch.setattr(lc, "attempt_login_click", fake_attempt)
+    monkeypatch.setattr(lc, "wait_login_click_spacing",
+                        lambda *args, **kwargs: None)
+    state = LoginClickState(deadline_mono=10000.0)
+    logged = []
+    maybe_click_login(state, "12345", "alt", 1000.0, log=logged.append,
+                      spacing_dir=tmp_path)
+    assert state.done
+    assert (tmp_path / ".last-login-click").exists()
+
+
+def test_maybe_click_login_waits_spacing_before_clicking(
+        tmp_path, monkeypatch):
+    # The wait happens before the click, not after: a recent stamp
+    # from another account delays this account's attempt.
+    waited = []
+    record_login_click(tmp_path, now=1000.0)
+
+    def fake_wait(runtime_dir, now=None, sleep=None):
+        waited.append(runtime_dir)
+
+    def fake_attempt(wid, state=None):
+        return False, False, "game window did not become active"
+
+    monkeypatch.setattr(lc, "wait_login_click_spacing", fake_wait)
+    monkeypatch.setattr(lc, "attempt_login_click", fake_attempt)
+    state = LoginClickState(deadline_mono=10000.0)
+    maybe_click_login(state, "12345", "alt", 1000.0, log=lambda line: None,
+                      spacing_dir=tmp_path)
+    assert waited == [tmp_path]

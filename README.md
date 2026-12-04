@@ -122,9 +122,16 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
 
 * **Run:** Select multiple accounts and click **Launch selected**
   (labelled **Launch N accounts** when several are selected). Launches
-  are queued: at most `GW2_MAX_CLIENTS` game clients run at once, with
-  `GW2_LAUNCH_DELAY` seconds between starts (set it in `config.sh` or via
-  Settings → Settings…). Accounts
+  are queued and strictly sequential: at most `GW2_MAX_CLIENTS` game
+  clients run at once, with `GW2_LAUNCH_DELAY` seconds between starts
+  (set it in `config.sh` or via Settings → Settings…) — and the next
+  launch does not START until the previous account's login phase has
+  resolved (its LOG IN click was verified, it gave up, or its game
+  exited), so queued clients never fight for foreground. Each
+  supervisor records the outcome in `<runtime>/<name>.login-status`
+  (`clicked` / `gave-up` / `disabled` / `exited` /
+  `window-never-found` / `error`); if a login never resolves, the
+  queue proceeds after ~90 s rather than waiting forever. Accounts
   already queued or running are skipped; **Stop Queue** clears pending
   launches and leaves running games alone. Queued accounts show "Queued"
   in the list.

@@ -113,10 +113,23 @@ class GW2Launcher:
     def game_env(self, prefix):
         """Environment for a Wine child process: the ambient
         environment plus the configured Wine options, with
-        WINEPREFIX set to `prefix` (it always wins)."""
+        WINEPREFIX set to `prefix` (it always wins).
+
+        TMP/TEMP are pointed at the Temp folder inside this
+        account's prefix — the overlay makes it per-account — so
+        two clients never share temp/cache files (the
+        CoherentUI-copy race analogue: Gw2Launcher sets TMP to a
+        per-account dir for the same reason). The ambient TMP
+        (typically /tmp, shared by every client) would otherwise
+        leak into the game's Windows TEMP. Wine defaults to the
+        in-prefix Temp dir when TMP is unset; this makes it
+        explicit and immune to the launcher's ambient env."""
         env = os.environ.copy()
         env.update(self.wine_env)
         env["WINEPREFIX"] = str(prefix)
+        temp = f"C:\\users\\{current_username()}\\Temp"
+        env["TMP"] = temp
+        env["TEMP"] = temp
         return env
 
     def check_reqs(self):
@@ -274,6 +287,12 @@ class GW2Launcher:
         # Copy GFX and Local.dat
         dest_conf_dir = acc_runtime / f"drive_c/users/{current_username()}/AppData/Roaming/Guild Wars 2"
         dest_conf_dir.mkdir(parents=True, exist_ok=True)
+
+        # The game's Windows TEMP (see game_env) lives inside this
+        # account's prefix: make sure the dir exists, so temp-file
+        # creation cannot fail on a missing directory.
+        temp_dir = acc_runtime / f"drive_c/users/{current_username()}/Temp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
 
         account_gfx = self.data_dir / f"{name}.xml"
         template_gfx = self.data_dir / self.gfx_file
