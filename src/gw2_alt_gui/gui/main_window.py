@@ -69,6 +69,7 @@ from ..queue import (
     unmark_configuring,
     update_batch_worker,
 )
+from ..supervisor_log import tail_supervisor_log
 from ..safety import pid_file_is_live, validate_account_name
 from ..tracking import format_last_launched, format_last_launched_absolute
 from ..windows import (
@@ -194,6 +195,11 @@ class GW2Window(QMainWindow):
         self.log_window = None
         self.log_text = None
         self.settings_dialog = None
+        # Per-account byte offsets into <runtime>/<name>.log for the
+        # supervisor-line mirroring in poll_status (see
+        # supervisor_log.py): only running accounts hold an offset,
+        # so a stopped account restarts clean on its next launch.
+        self._sup_log_offsets = {}
 
         self.theme_scheme = normalize_theme_scheme(
             config.get("GW2_THEME", "system"))
@@ -601,6 +607,20 @@ class GW2Window(QMainWindow):
         self.tree.setUpdatesEnabled(True)
         self.tree.verticalScrollBar().setValue(scroll)
 
+    def _mirror_supervisor_log(self, name):
+        """Mirror new supervisor lines from <runtime>/<name>.log into
+        the GUI event log, prefixed with the account name. Runs on
+        the GUI thread (poll_status, QTimer), so log_event — which is
+        thread-safe — is the only cross-thread touch, and no widget
+        is ever touched from the worker thread. A stopped account
+        drops its offset, so its next launch starts clean."""
+        path = self.launcher.runtime_dir / f"{name}.log"
+        offset = self._sup_log_offsets.get(name, 0)
+        lines, new_offset = tail_supervisor_log(path, offset)
+        self._sup_log_offsets[name] = new_offset
+        for line in lines:
+            log_event(f"{name}: {line}")
+
     def poll_status(self):
         running = queued = 0
         for item in self._items():
@@ -609,8 +629,13 @@ class GW2Window(QMainWindow):
             key = state_key(status)
             if key == STATE_RUNNING:
                 running += 1
+                self._mirror_supervisor_log(acc)
             elif status == "Queued":
                 queued += 1
+            else:
+                # Not running: drop the tail offset, so the next
+                # launch mirrors from the start of its fresh log.
+                self._sup_log_offsets.pop(acc, None)
             placement = get_window_placement(self.settings, acc)
             stamp = format_last_launched_absolute(self.launcher.runtime_dir, acc)
             # Column 1 tooltip: placement line plus the absolute launch
@@ -798,7 +823,8 @@ class GW2Window(QMainWindow):
             # next launch).
             enqueue_launches(names, self.launcher.launch_delay,
                              self.launcher.max_clients,
-                             self.launcher.runtime_dir)
+                             self.launcher.runtime_dir,
+                             self.launcher.login_gate_timeout_secs)
 
         elif action == "config":
             if len(names) > 1:

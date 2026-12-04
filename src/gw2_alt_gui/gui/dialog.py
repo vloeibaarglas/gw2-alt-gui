@@ -67,6 +67,28 @@ def validate_aspect_ratio(text):
     return None
 
 
+def validate_offset_frac(text):
+    """Error string when a 2FA button-offset value is not empty and
+    not "x,y" with both parts fractions in (0, 1), else None. Empty
+    is valid: it means the dismiss is disabled. An out-of-range or
+    unparsable value is rejected here, not just at load time — a bad
+    offset that silently disabled the dismiss would look identical
+    to an unconfigured one."""
+    text = text.strip()
+    if not text:
+        return None
+    parts = text.split(",")
+    if len(parts) != 2:
+        return 'button offset must look like "0.50,0.82"'
+    try:
+        x, y = float(parts[0].strip()), float(parts[1].strip())
+    except ValueError:
+        return 'button offset must look like "0.50,0.82"'
+    if not (0 < x < 1 and 0 < y < 1):
+        return "button offset fractions must be between 0 and 1"
+    return None
+
+
 FLAGS_FORBIDDEN = (";", "\n", '"', "$", "`", "(", ")")
 
 
@@ -311,6 +333,11 @@ class SettingsDialog(QDialog):
                 ar_error = validate_aspect_ratio(new)
                 if ar_error:
                     errors.append(f"{opt['label']}: {ar_error}")
+                    continue
+            if opt["kind"] == "offset" and new:
+                off_error = validate_offset_frac(new)
+                if off_error:
+                    errors.append(f"{opt['label']}: {off_error}")
                     continue
             if opt["kind"] == "choice" and new not in opt["choices"]:
                 errors.append(f"{opt['label']}: must be one of "
