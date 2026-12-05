@@ -15,7 +15,7 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
-## Mouse-deferral auto-click: trace log, LOG IN retry, failed-window parking
+## 749a72e — Mouse-deferral auto-click: trace log, LOG IN retry, failed-window parking (2026-12-04)
 
 The 2026-12-04 live run (13 accounts, 3 launched) showed two
 failure modes the straight-line sequence could not see: a failed
