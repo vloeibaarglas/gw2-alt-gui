@@ -91,13 +91,24 @@ def test_auto_click_config_flag_on():
 # --- click orchestration with stubbed xdotool ---
 
 class _FakeRun:
-    """Stand-in for subprocess.run: records commands."""
+    """Stand-in for subprocess.run: records commands, and tracks the
+    pointer the way a real X server would — a mousemove moves it,
+    so getmouselocation (below) reads back where the pointer
+    actually is. Tests that simulate the user moving the mouse set
+    `pointer` directly."""
 
     def __init__(self):
         self.calls = []
+        self.pointer = (10, 20)
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(list(cmd))
+        if cmd[:2] == ["xdotool", "mousemove"]:
+            if len(cmd) > 3 and cmd[2] == "--sync":
+                # Combined mousemove --sync X Y click 1.
+                self.pointer = (int(cmd[3]), int(cmd[4]))
+            else:
+                self.pointer = (int(cmd[2]), int(cmd[3]))
         return types.SimpleNamespace(returncode=0)
 
 
@@ -124,15 +135,23 @@ def _stub_clock(monkeypatch):
     return clock
 
 
-def _stub_xdotool(monkeypatch, fake_run, geometries):
+def _stub_xdotool(monkeypatch, fake_run, geometries, mouse_readings=None):
     """getwindowgeometry yields `geometries` in order (the last one
     repeats), so a test can move the window between reads.
-    getmouselocation is fixed."""
+    getmouselocation reads the fake pointer (which the fake run
+    moves on mousemove) — or, when `mouse_readings` is given, the
+    readings in order, so a test can have the user move the mouse
+    between the click's own pointer reads."""
     calls = {"n": 0}
+    readings = list(mouse_readings or [])
 
     def fake_check_output(cmd, **kwargs):
         if cmd[:2] == ["xdotool", "getmouselocation"]:
-            return "X=10\nY=20\nSCREEN=0\nWINDOW=99\n"
+            if readings:
+                x, y = readings.pop(0)
+            else:
+                x, y = fake_run.pointer
+            return f"X={x}\nY={y}\nSCREEN=0\nWINDOW=99\n"
         if cmd[:2] == ["xdotool", "getwindowgeometry"]:
             idx = min(calls["n"], len(geometries) - 1)
             calls["n"] += 1
@@ -150,9 +169,13 @@ def _stub_xdotool(monkeypatch, fake_run, geometries):
 
 
 def _click_calls(fake_run):
-    """(mousemove targets, clicks, raises, activates) recorded."""
+    """(mousemove targets, clicks, raises, activates) recorded.
+    The click is one invocation — mousemove --sync X Y click 1 —
+    so a click is a mousemove command containing "click"."""
     moves = [c for c in fake_run.calls if c[:2] == ["xdotool", "mousemove"]]
-    clicks = [c for c in fake_run.calls if c[:2] == ["xdotool", "click"]]
+    clicks = [c for c in fake_run.calls
+              if c[:2] == ["xdotool", "click"]
+              or (c[:2] == ["xdotool", "mousemove"] and "click" in c)]
     raises = [c for c in fake_run.calls
               if c[:2] == ["xdotool", "windowraise"]]
     activates = [c for c in fake_run.calls
@@ -172,11 +195,13 @@ def test_click_login_happy_path(monkeypatch):
     assert reason == ("clicked at (222, 634) "
                       "[window 1120x976+100+50]")
     moves, clicks, raises, activates = _click_calls(fake_run)
-    # Raise, then move to the button (geometry origin 100,50 +
-    # offset 130,585), then click, then the pointer restored.
+    # Raise, then one invocation for the click (mousemove --sync X Y
+    # click 1), then the pointer restored.
     assert ["xdotool", "windowraise", "12345"] in raises
-    assert ["xdotool", "mousemove", "--sync", "222", "634"] in moves
-    assert clicks == [["xdotool", "click", "1"]]
+    assert ["xdotool", "mousemove", "--sync", "222", "634", "click", "1"] \
+        in moves
+    assert clicks == [["xdotool", "mousemove", "--sync", "222", "634",
+                       "click", "1"]]
     assert moves[-1] == ["xdotool", "mousemove", "10", "20"]
     # No activation anywhere in the click path, and no screenshot
     # tool either.
@@ -225,7 +250,8 @@ def test_moved_window_between_attempts_changes_click_point(monkeypatch):
     clicked, _ = click_login_button("12345", "alt")
     assert clicked
     moves, _, _, _ = _click_calls(fake_run)
-    assert ["xdotool", "mousemove", "--sync", "222", "634"] in moves
+    assert ["xdotool", "mousemove", "--sync", "222", "634", "click", "1"] \
+        in moves
 
     moved = (200, 60, 1120, 976)
     fake_run = _FakeRun()
@@ -233,7 +259,8 @@ def test_moved_window_between_attempts_changes_click_point(monkeypatch):
     clicked, _ = click_login_button("12345", "alt")
     assert clicked
     moves, _, _, _ = _click_calls(fake_run)
-    assert ["xdotool", "mousemove", "--sync", "322", "644"] in moves
+    assert ["xdotool", "mousemove", "--sync", "322", "644", "click", "1"] \
+        in moves
 
 
 def test_click_login_no_geometry_skips(monkeypatch):
@@ -285,9 +312,9 @@ def test_no_activation_or_template_machinery_left_in_module():
                  "geometry_matches_screenshot"):
         assert not hasattr(lc, name), name
     params = list(inspect.signature(click_login_button).parameters)
-    assert params == ["wid", "name"]
+    assert params == ["wid", "name", "trace"]
     params = list(inspect.signature(click_2fa_button).parameters)
-    assert params == ["wid", "offset_frac", "name"]
+    assert params == ["wid", "offset_frac", "name", "trace"]
 
 
 def test_sequence_wait_constants_are_jerrys_flow():
@@ -373,12 +400,23 @@ def test_click_spacing_custom_value(tmp_path):
 
 def _stub_2fa_world(monkeypatch, geometry=None, coverer=None,
                     xdotool=True):
-    """Stub the X11 helpers click_2fa_button needs."""
+    """Stub the X11 helpers click_2fa_button needs. The fake pointer
+    starts at (0, 0) and moves on mousemove, like a real X server."""
     run_calls = []
-    monkeypatch.setattr(lc, "run_cmd",
-                        lambda cmd, **kw: run_calls.append(list(cmd)) or
-                        types.SimpleNamespace(returncode=0))
-    monkeypatch.setattr(lc, "get_mouse_location", lambda: (0, 0))
+    pointer = {"xy": (0, 0)}
+
+    def fake_run(cmd, **kw):
+        run_calls.append(list(cmd))
+        if cmd[:2] == ["xdotool", "mousemove"]:
+            if len(cmd) > 3 and cmd[2] == "--sync":
+                pointer["xy"] = (int(cmd[3]), int(cmd[4]))
+            else:
+                pointer["xy"] = (int(cmd[2]), int(cmd[3]))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(lc, "run_cmd", fake_run)
+    monkeypatch.setattr(lc, "get_mouse_location",
+                        lambda: pointer["xy"])
     monkeypatch.setattr(lc, "_window_geometry",
                         lambda wid: geometry)
     monkeypatch.setattr(lc, "_find_coverer", lambda wid, x, y: coverer)
@@ -399,8 +437,8 @@ def test_click_2fa_at_origin_plus_offset(monkeypatch):
     assert reason == ("clicked at (1213, 590) "
                       "[window 1920x1080+100+50]")
     assert ["xdotool", "windowraise", "12345"] in run_calls
-    assert ["xdotool", "mousemove", "--sync", "1213", "590"] in run_calls
-    assert ["xdotool", "click", "1"] in run_calls
+    assert ["xdotool", "mousemove", "--sync", "1213", "590", "click", "1"] \
+        in run_calls
     # The pointer is restored afterwards, and no activation.
     assert ["xdotool", "mousemove", "0", "0"] in run_calls
     assert not any(c[:2] == ["xdotool", "windowactivate"]
@@ -418,7 +456,8 @@ def test_click_2fa_at_login_size(monkeypatch):
     clicked, reason = click_2fa_button(
         "12345", (0.212, 0.591), "alt")
     assert clicked
-    assert ["xdotool", "mousemove", "--sync", "527", "627"] in run_calls
+    assert ["xdotool", "mousemove", "--sync", "527", "627", "click", "1"] \
+        in run_calls
     assert reason == ("clicked at (527, 627) "
                       "[window 1120x976+100+50]")
 
@@ -517,11 +556,32 @@ class _SeqWorld:
         monkeypatch.setattr(lc.time, "sleep", self.clock.sleep)
         monkeypatch.setattr(lc.time, "monotonic", self.clock.monotonic)
         self.run_calls = []
-        monkeypatch.setattr(
-            lc, "run_cmd",
-            lambda cmd, **kw: self.run_calls.append(list(cmd)) or
-            types.SimpleNamespace(returncode=0))
-        monkeypatch.setattr(lc, "get_mouse_location", lambda: (0, 0))
+        # The fake pointer starts at (0, 0) and moves on mousemove,
+        # like a real X server. A test simulates the user by setting
+        # `self.pointer` directly between steps, or by pushing
+        # scripted readings into `self.mouse_readings` (consumed in
+        # order by getmouselocation, before the stateful pointer).
+        self.pointer = [0, 0]
+        self.mouse_readings = []
+
+        def fake_run(cmd, **kw):
+            self.run_calls.append(list(cmd))
+            if cmd[:2] == ["xdotool", "mousemove"]:
+                if len(cmd) > 3 and cmd[2] == "--sync":
+                    self.pointer = [int(cmd[3]), int(cmd[4])]
+                else:
+                    self.pointer = [int(cmd[2]), int(cmd[3])]
+            return types.SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(lc, "run_cmd", fake_run)
+
+        def fake_mouse_location():
+            if self.mouse_readings:
+                return self.mouse_readings.pop(0)
+            return tuple(self.pointer)
+
+        monkeypatch.setattr(lc, "get_mouse_location",
+                            fake_mouse_location)
         monkeypatch.setattr(lc.shutil, "which",
                             lambda name: f"/usr/bin/{name}"
                             if name == "xdotool" else None)
@@ -539,8 +599,10 @@ class _SeqWorld:
         return seq.step("12345", t, prepare=prepare)
 
     def clicks(self):
+        # One invocation per click: mousemove --sync X Y click 1.
         return [c for c in self.run_calls
-                if c[:2] == ["xdotool", "click"]]
+                if c[:2] == ["xdotool", "click"]
+                or (c[:2] == ["xdotool", "mousemove"] and "click" in c)]
 
     def moves(self):
         return [c for c in self.run_calls
@@ -549,6 +611,10 @@ class _SeqWorld:
     def activates(self):
         return [c for c in self.run_calls
                 if c[:2] == ["xdotool", "windowactivate"]]
+
+    def lowers(self):
+        return [c for c in self.run_calls
+                if c[:2] == ["xdotool", "windowlower"]]
 
 
 def _sequence(monkeypatch, **overrides):
@@ -566,9 +632,10 @@ def test_sequence_happy_path_launches_after_first_2fa(monkeypatch):
     # t=1005 — the second 2FA click never runs.
     world, seq, logged = _sequence(monkeypatch)
     assert world.step(seq, 1000.0) == (None, None)
-    assert world.clicks() == [["xdotool", "click", "1"]]
+    assert world.clicks() == [["xdotool", "mousemove", "--sync",
+                               "222", "634", "click", "1"]]
     assert world.moves() == [["xdotool", "mousemove", "--sync",
-                              "222", "634"]]
+                              "222", "634", "click", "1"]]
     assert any("Auto-clicked LOG IN for alt: clicked at (222, 634)"
                in line for line in logged)
     # Before the 3 s delay: no 2FA click.
@@ -578,7 +645,7 @@ def test_sequence_happy_path_launches_after_first_2fa(monkeypatch):
     # At the delay: the first 2FA click, at the login-size point.
     assert world.step(seq, 1003.0) == (None, None)
     assert len(world.clicks()) == 2
-    assert ["xdotool", "mousemove", "--sync", "527", "627"] \
+    assert ["xdotool", "mousemove", "--sync", "527", "627", "click", "1"] \
         in world.moves()
     assert any("2FA dismiss clicked for alt: clicked at (527, 627)"
                in line for line in logged)
@@ -611,7 +678,7 @@ def test_sequence_slow_transition_second_2fa_click(monkeypatch):
     assert world.step(seq, 1008.0) == (None, None)
     assert len(world.clicks()) == 3
     assert world.moves().count(["xdotool", "mousemove", "--sync",
-                                "527", "627"]) == 2
+                                "527", "627", "click", "1"]) == 2
     # Main window appears inside the final wait: launched.
     world.main_visible = True
     assert world.step(seq, 1010.0) == (
@@ -622,7 +689,10 @@ def test_sequence_slow_transition_second_2fa_click(monkeypatch):
 
 def test_sequence_failure_when_no_main_window(monkeypatch):
     # The window never leaves the login size: after the second 2FA
-    # click and the 10 s final wait, the sequence logs a failure.
+    # click and the 10 s final wait, the sequence does ONE more LOG
+    # IN click and runs a second cycle — and only then fails, noting
+    # the retry. The failed login window is parked (windowlower) so
+    # it does not cover the next account's 2FA button.
     world, seq, logged = _sequence(monkeypatch)
     assert world.step(seq, 1000.0) == (None, None)
     assert world.step(seq, 1003.0) == (None, None)
@@ -630,14 +700,33 @@ def test_sequence_failure_when_no_main_window(monkeypatch):
     assert len(world.clicks()) == 3
     # Inside the final wait: still running.
     assert world.step(seq, 1017.0) == (None, None)
-    assert world.step(seq, 1018.0) == (
-        "failed", "no main window after login sequence")
+    # At the final deadline: the retry LOG IN click lands.
+    assert world.step(seq, 1018.0) == (None, None)
+    assert len(world.clicks()) == 4
+    assert any("Auto-click retrying LOG IN for alt: clicked at "
+               "(222, 634)" in line for line in logged)
+    # Second cycle: 2FA at +3 s, second 2FA at +8 s, final wait to
+    # +18 s, then the failure — with the retry noted.
+    assert world.step(seq, 1021.0) == (None, None)
+    assert len(world.clicks()) == 5
+    assert world.step(seq, 1026.0) == (None, None)
+    assert len(world.clicks()) == 6
+    assert world.step(seq, 1035.0) == (None, None)
+    assert world.step(seq, 1036.0) == (
+        "failed", "no main window after login sequence "
+                  "(retried LOG IN once)")
     assert seq.done and seq.outcome == "failed"
     assert any("Auto-click failed for alt: no main window after "
-               "login sequence" in line for line in logged)
-    assert world.step(seq, 1019.0) == (
-        "failed", "no main window after login sequence")
+               "login sequence (retried LOG IN once)"
+               in line for line in logged)
+    assert world.step(seq, 1037.0) == (
+        "failed", "no main window after login sequence "
+                  "(retried LOG IN once)")
     assert world.activates() == []
+    # The failed login window was parked exactly once.
+    assert world.lowers() == [["xdotool", "windowlower", "12345"]]
+    assert any("Auto-click parking failed login window for alt "
+               "(windowlower)." in line for line in logged)
 
 
 def test_sequence_already_past_login_launches_without_click(monkeypatch):
@@ -735,12 +824,26 @@ def test_sequence_zero_waits_runs_straight_through(monkeypatch):
     assert world.step(seq, 1000.0) == (None, None)
     assert len(world.clicks()) == 1
     # Same instant the first 2FA click's retry window is already
-    # over (delay + autoplay = 0), so the sequence goes straight to
-    # the second 2FA click, then the final wait is already expired.
+    # over (delay + autoplay = 0), so wait_2fa skips its click and
+    # wait_autoplay fires the only 2FA click of the first cycle;
+    # the final wait is already expired too.
     assert world.step(seq, 1000.0) == (None, None)
     assert len(world.clicks()) == 2
+    # Third step: the final wait is expired, so the retry LOG IN
+    # click fires.
+    assert world.step(seq, 1000.0) == (None, None)
+    assert len(world.clicks()) == 3
+    assert any("Auto-click retrying LOG IN for alt: clicked at "
+               "(222, 634)" in line for line in logged)
+    # Fourth step: the second cycle's single 2FA click.
+    assert world.step(seq, 1000.0) == (None, None)
+    assert len(world.clicks()) == 4
+    # Fifth step: the second final wait is expired and the retry
+    # is spent — the failure, with the retry noted.
     assert world.step(seq, 1000.0) == (
-        "failed", "no main window after login sequence")
+        "failed", "no main window after login sequence "
+                  "(retried LOG IN once)")
+    assert len(world.clicks()) == 4
 
 
 def test_sequence_wait_fallbacks():
@@ -752,3 +855,161 @@ def test_sequence_wait_fallbacks():
     assert _wait_secs(0, 3.0) == 0
     assert _wait_secs("2.5", 3.0) == 2.5
     assert _wait_secs(7, 3.0) == 7.0
+
+
+# --- single invocation, conditional restore, deferral, retry ---
+
+def test_click_login_single_invocation(monkeypatch):
+    # The mousemove and the click are ONE xdotool invocation —
+    # there is no separate `click` command for the user's mouse to
+    # interpose between.
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run, [LOGIN_GEOM, LOGIN_GEOM])
+    _stub_clock(monkeypatch)
+    clicked, _ = click_login_button("12345", "alt")
+    assert clicked
+    assert ["xdotool", "click", "1"] not in fake_run.calls
+    assert len([c for c in fake_run.calls if "click" in c]) == 1
+    assert ["xdotool", "mousemove", "--sync", "222", "634", "click", "1"] \
+        in fake_run.calls
+
+
+def test_click_login_pointer_moved_during_click_skips_restore(monkeypatch):
+    # The user moves the mouse between the click's own pointer
+    # reads: the post-click read is far from the click point, so
+    # the click is flagged as possibly stolen and the pointer is
+    # left where the user put it — not dragged back.
+    fake_run = _FakeRun()
+    _stub_xdotool(monkeypatch, fake_run, [LOGIN_GEOM, LOGIN_GEOM],
+                  mouse_readings=[(10, 20), (999, 999), (999, 999)])
+    _stub_clock(monkeypatch)
+    clicked, reason = click_login_button("12345", "alt")
+    assert clicked
+    assert "pointer at (999, 999) after click — click may have been stolen" \
+        in reason
+    assert "pointer restore skipped (user moved the mouse)" in reason
+    assert ["xdotool", "mousemove", "10", "20"] not in fake_run.calls
+
+
+def test_sequence_2fa_deferred_when_pointer_moves(monkeypatch):
+    # The user starts moving the mouse during the 3 s post-login
+    # wait: the 2FA click is skipped this step and retried on the
+    # next one, once the pointer is still again.
+    world, seq, logged = _sequence(monkeypatch)
+    assert world.step(seq, 1000.0) == (None, None)
+    assert len(world.clicks()) == 1
+    world.pointer = [300, 400]
+    assert world.step(seq, 1003.0) == (None, None)
+    assert len(world.clicks()) == 1
+    assert any("2FA dismiss not done for alt: user is using the "
+               "mouse (pointer moved (300, 400) px); will retry"
+               in line for line in logged)
+    # Pointer still at (300, 400): the next step clicks.
+    assert world.step(seq, 1004.0) == (None, None)
+    assert len(world.clicks()) == 2
+    world.main_visible = True
+    assert world.step(seq, 1005.0) == (
+        "launched", "main window is now 1600x900")
+
+
+def test_sequence_login_retry_deferred_when_pointer_moves(monkeypatch):
+    # The retry LOG IN click is deferred the same way — and the
+    # deferral does not consume the retry: the next step lands it
+    # and the second cycle runs.
+    world, seq, logged = _sequence(monkeypatch)
+    assert world.step(seq, 1000.0) == (None, None)
+    assert world.step(seq, 1003.0) == (None, None)
+    assert world.step(seq, 1008.0) == (None, None)
+    assert world.step(seq, 1017.0) == (None, None)
+    world.pointer = [300, 400]
+    assert world.step(seq, 1018.0) == (None, None)
+    assert len(world.clicks()) == 3
+    assert any("Auto-click LOG IN not yet for alt: user is using "
+               "the mouse (pointer moved (300, 400) px); will retry"
+               in line for line in logged)
+    # Pointer still: the retry lands on the next step.
+    assert world.step(seq, 1019.0) == (None, None)
+    assert len(world.clicks()) == 4
+    assert any("Auto-click retrying LOG IN for alt: clicked at "
+               "(222, 634)" in line for line in logged)
+    assert world.step(seq, 1022.0) == (None, None)
+    assert world.step(seq, 1027.0) == (None, None)
+    world.main_visible = True
+    assert world.step(seq, 1030.0) == (
+        "launched", "main window is now 1600x900")
+
+
+def test_sequence_login_retry_refused_fails_immediately(monkeypatch):
+    # The retry LOG IN click is covered: the retry was the last
+    # chance, so the sequence fails now — naming the refusal — and
+    # parks the failed login window.
+    world, seq, logged = _sequence(monkeypatch)
+    assert world.step(seq, 1000.0) == (None, None)
+    assert world.step(seq, 1003.0) == (None, None)
+    assert world.step(seq, 1008.0) == (None, None)
+    assert world.step(seq, 1017.0) == (None, None)
+    world.coverer = (777, "Firefox")
+    assert world.step(seq, 1018.0) == (
+        "failed", "no main window after login sequence "
+                  "(retried LOG IN once; retry refused: LOG IN button "
+                  "covered by 'Firefox' (window 777))")
+    assert len(world.clicks()) == 3
+    assert world.lowers() == [["xdotool", "windowlower", "12345"]]
+    assert any("Auto-click failed for alt: no main window after "
+               "login sequence (retried LOG IN once; retry refused: "
+               "LOG IN button covered by 'Firefox' (window 777))"
+               in line for line in logged)
+
+
+# --- trace: every skip recorded, no dedup ---
+
+import json
+
+from gw2_alt_gui.trace import TraceWriter
+
+
+def _read_trace(path):
+    return [json.loads(line)
+            for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_sequence_trace_records_every_skip(monkeypatch, tmp_path):
+    tracer = TraceWriter(tmp_path / "alt.trace.jsonl")
+    world, seq, logged = _sequence(monkeypatch, trace=tracer)
+    assert world.step(seq, 1000.0) == (None, None)
+    # Two deferrals in a row, the pointer moving each time: both
+    # are recorded (the trace never dedups — the deduped human log
+    # is what hid the 16 s gaps in the 2026-12-04 run).
+    world.pointer = [300, 400]
+    assert world.step(seq, 1003.0) == (None, None)
+    world.pointer = [500, 600]
+    assert world.step(seq, 1004.0) == (None, None)
+    assert world.step(seq, 1005.0) == (None, None)
+    world.main_visible = True
+    assert world.step(seq, 1006.0) == (
+        "launched", "main window is now 1600x900")
+
+    events = _read_trace(tmp_path / "alt.trace.jsonl")
+    assert events
+    for event in events:
+        assert "ts" in event and "." in event["ts"]
+        assert isinstance(event["mono"], float)
+    kinds = [event["event"] for event in events]
+    assert kinds.count("click_attempt") == 2
+    assert kinds.count("click_skipped") == 2
+    assert kinds.count("user_active") == 2
+    skips = [e for e in events if e["event"] == "click_skipped"]
+    assert skips[0]["pointer_delta"] == [300, 400]
+    assert skips[1]["pointer_delta"] == [200, 200]
+    assert skips[0]["kind"] == "REMIND ME LATER"
+    login_click = [e for e in events
+                   if e["event"] == "click_attempt"
+                   and e["kind"] == "LOG IN"][0]
+    assert login_click["point"] == [222, 634]
+    assert login_click["pointer_before"] == [0, 0]
+    assert login_click["pointer_after"] == [222, 634]
+    assert login_click["outcome"] == "clicked"
+    assert "size_transition" in kinds
+    assert "main_window" in kinds
+    assert events[-1]["event"] == "status"
+    assert events[-1]["outcome"] == "launched"

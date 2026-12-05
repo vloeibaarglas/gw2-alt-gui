@@ -15,6 +15,56 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## Mouse-deferral auto-click: trace log, LOG IN retry, failed-window parking
+
+The 2026-12-04 live run (13 accounts, 3 launched) showed two
+failure modes the straight-line sequence could not see: a failed
+account's login window stayed on the one shared placement slot
+(2566,1028) and covered the next accounts' two-factor buttons, and
+clicks that fired geometrically still did not take — the log's
+"clicked at (x, y)" is the intended point, not a measurement of
+where the pointer was. This commit fixes both, and adds the trace
+that makes the next failure diagnosable.
+
+Mouse-activity deferral: before every click the sequence samples
+the pointer and keeps the last sample; a move of more than 5 px
+(`MOUSE_MOVE_TOLERANCE_PX`) on either axis since the last sample
+skips the click this step (deduped "not yet" line in the human log,
+raw signal in the trace) and retries on the next hunt iteration.
+The first sample has no baseline and counts as idle; an unreadable
+pointer fails open. A deferred retry does not consume the retry.
+Single-invocation click: the move and the click are now one
+`xdotool mousemove --sync X Y click 1`, killing the process-spawn
+gap the user's mouse could interpose in. After the click the
+pointer is read once — far from the click point means the click may
+have been stolen, and the reason says so — and the restore is
+conditional: the pointer returns to where it was before the click
+only when it is still at the click point, so a moved pointer is
+left where the user put it.
+
+LOG IN retry: when the final wait expires with no main window, the
+sequence does one more LOG IN click and runs the timing a second
+time (two cycles ≈ 36 s with defaults, inside the 90 s queue gate
+timeout). A refused retry fails immediately, naming the refusal.
+Failure reads "no main window after login sequence (retried LOG IN
+once)". On failure the login window is parked (best-effort
+`xdotool windowlower`, never raising) so it drops below the next
+accounts' windows. Duplicate-placement warning: at prepare time the
+supervisor scans `settings.json` for other accounts whose stored
+placement is within 8 px and logs a warning naming them.
+
+Trace log (`trace.py`, `<runtime>/<name>.trace.jsonl`): one JSON
+object per line, millisecond wall-clock `ts` plus monotonic `mono`,
+appended across launches. Events: `launch`, `window_found`,
+`renamed`, `placement_applied` (target + geometry read right
+after), `click_attempt` (kind, point, pointer_before/after,
+coverer, outcome, reason), `click_skipped` (every skip, no dedup),
+`user_active`, `size_transition`, `main_window`, `status`,
+`gate_released`. The writer opens lazily and never raises. The
+human log is unchanged otherwise. Known residual: motion
+detection cannot see a user who moves the mouse and stops exactly
+between samples — the post-click pointer check is the backstop.
+
 ## d5a1e97 — Click without activating: straight-line auto-click sequence (2026-12-03)
 
 The auto-click is now a straight-line sequence, run by a

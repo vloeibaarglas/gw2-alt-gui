@@ -47,7 +47,7 @@ class _FakeRun:
 
 class _FakeClock:
     """time.sleep / time.monotonic with a clock that only advances
-    when slept, so the 15 s verification window runs instantly."""
+    when slept, so the sequence's waits run instantly."""
 
     def __init__(self, start=1000.0):
         self.now = start
@@ -84,6 +84,10 @@ class _FakeWorld:
         self.stacking_error = stacking_error
         self.geom_calls = {}
         self.calls = []
+        # The fake pointer starts at (10, 20); _setup moves it on
+        # mousemove, so getmouselocation reads back where the
+        # pointer actually is.
+        self.pointer = (10, 20)
 
     def check_output(self, cmd, **kwargs):
         self.calls.append(list(cmd))
@@ -105,7 +109,8 @@ class _FakeWorld:
             return (f"_NET_WM_STATE(ATOM) = {state}\n"
                     f"_NET_WM_DESKTOP(CARDINAL) = {desktop}\n")
         if cmd[:2] == ["xdotool", "getmouselocation"]:
-            return "X=10\nY=20\nSCREEN=0\nWINDOW=99\n"
+            x, y = self.pointer
+            return f"X={x}\nY={y}\nSCREEN=0\nWINDOW=99\n"
         if cmd[:2] == ["xdotool", "getwindowgeometry"]:
             wid = int(cmd[3])
             seq = self.geometries[wid]
@@ -132,14 +137,28 @@ def _setup(monkeypatch, world):
     monkeypatch.setattr(
         lc.shutil, "which",
         lambda name: f"/usr/bin/{name}" if name == "xdotool" else None)
-    monkeypatch.setattr(lc, "run_cmd", fake_run)
+
+    def run(cmd, **kwargs):
+        result = fake_run(cmd, **kwargs)
+        if cmd[:2] == ["xdotool", "mousemove"]:
+            if len(cmd) > 3 and cmd[2] == "--sync":
+                # Combined mousemove --sync X Y click 1.
+                world.pointer = (int(cmd[3]), int(cmd[4]))
+            else:
+                world.pointer = (int(cmd[2]), int(cmd[3]))
+        return result
+
+    monkeypatch.setattr(lc, "run_cmd", run)
     monkeypatch.setattr(lc, "check_output_cmd", world.check_output)
     return fake_run
 
 
 def _click_calls(fake_run):
     moves = [c for c in fake_run.calls if c[:2] == ["xdotool", "mousemove"]]
-    clicks = [c for c in fake_run.calls if c[:2] == ["xdotool", "click"]]
+    # One invocation per click: mousemove --sync X Y click 1.
+    clicks = [c for c in fake_run.calls
+              if c[:2] == ["xdotool", "click"]
+              or (c[:2] == ["xdotool", "mousemove"] and "click" in c)]
     return moves, clicks
 
 
@@ -241,8 +260,10 @@ def test_no_coverer_click_proceeds(monkeypatch):
     assert clicked
     assert "clicked at (222, 634)" in reason
     moves, clicks = _click_calls(fake_run)
-    assert ["xdotool", "mousemove", "--sync", "222", "634"] in moves
-    assert clicks == [["xdotool", "click", "1"]]
+    assert ["xdotool", "mousemove", "--sync", "222", "634", "click", "1"] \
+        in moves
+    assert clicks == [["xdotool", "mousemove", "--sync", "222", "634",
+                       "click", "1"]]
 
 
 def test_coverer_above_blocks_click(monkeypatch):
@@ -253,9 +274,10 @@ def test_coverer_above_blocks_click(monkeypatch):
     assert "LOG IN button covered by 'Firefox' (window 777)" in reason
     _, clicks = _click_calls(fake_run)
     assert clicks == []
-    # No move to the button at all — only the pointer restore.
+    # No move at all — the click never started, so the pointer was
+    # never moved and there is nothing to restore.
     moves, _ = _click_calls(fake_run)
-    assert moves == [["xdotool", "mousemove", "10", "20"]]
+    assert moves == []
     # The raise happens before the stacking check (a restack, no
     # focus request); no windowactivate anywhere in the click path.
     assert _raises(fake_run) == [["xdotool", "windowraise", "12345"]]
@@ -376,7 +398,8 @@ def test_coverer_over_stale_point_only_click_proceeds(monkeypatch):
     clicked, _ = click_login_button(str(GAME_WID), "alt")
     assert clicked
     moves, _ = _click_calls(fake_run)
-    assert ["xdotool", "mousemove", "--sync", "226", "634"] in moves
+    assert ["xdotool", "mousemove", "--sync", "226", "634", "click", "1"] \
+        in moves
 
 
 def test_coverer_name_unreadable_falls_back_to_wid(monkeypatch):

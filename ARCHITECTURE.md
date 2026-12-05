@@ -37,11 +37,13 @@ src/gw2_alt_gui/
   login_status.py  Login-phase status file (<name>.login-status):
                    the readiness gate's signal
   placement.py     Per-account window placement (capture/apply) +
-                   drift correction
+                   drift correction + duplicate-placement scan
   tracking.py      Last-launched timestamps + relative-time display
   windows.py       xdotool helpers: activate, grid layout, monitors
   login_click.py   LOG IN auto-click: geometric click + stacking check
-                   + cross-account click spacing
+                   + cross-account click spacing + mouse-activity
+                   deferral + one LOG IN retry + failed-window parking
+  trace.py         Per-account JSONL trace of one launch (never raises)
   single_instance.py  Non-blocking flock guard (one launcher window)
   gui/
     dialog.py      Qt Settings dialog (one row per config.sh option)
@@ -273,10 +275,10 @@ and the login window makes it sound:
   1120x976 size gate still applies.
 
 The sequence (`LoginSequence`, one per launch attempt, stepped by
-the hunt loop) is straight-line — no retries, no budget, no
-deadline — because login and the two-factor prompt are the same
-window at the same 1120x976 size, so size can never verify the LOG
-IN click and there is nothing to re-verify:
+the hunt loop) is straight-line — no budget, no deadline — with
+exactly one LOG IN retry, because login and the two-factor prompt
+are the same window at the same 1120x976 size, so size can never
+verify the LOG IN click and there is nothing to re-verify:
 
 1. **LOG IN click**: when the hunt first sees the account's window
    at the login size, the supervisor renames and places it
@@ -286,17 +288,23 @@ IN click and there is nothing to re-verify:
    immediately before the click (a move of more than 8 px since the
    check means no click from stale coordinates), stacking check on
    the exact point (`_find_coverer`, see below), `windowraise`,
-   then a real mouse click (`xdotool mousemove --sync` + `click 1`,
-   not a synthetic window event, not Enter) at window origin + the
-   fractional offset (122/1120, 584/976). The pointer position is
-   saved first and restored after. The click never activates the
-   window: a real-pointer click lands on whatever window is under
-   the pointer whether it is focused or not, and focuses it as a
-   side effect, so `windowraise` (restack only, no focus request,
-   no attention bell) is all the preparation a click needs — and
-   KWin refuses `windowactivate` while the user is busy, which was
-   the dozens-of-seconds wait the old flow spent on activation.
-   The shared cross-account spacing stamp applies before this click
+   then a real mouse click — one `xdotool` invocation,
+   `mousemove --sync X Y click 1` (not a synthetic window event,
+   not Enter), at window origin + the fractional offset (122/1120,
+   584/976). The move and the click are one invocation because two
+   separate invocations left a process-spawn gap in which the user's
+   own mouse could interpose and steal the click while the log still
+   claimed the intended point. The pointer position is saved first
+   and restored after — but only when it is still at the click
+   point: a pointer the user moved during the click is left where
+   they put it. The click never activates the window: a real-pointer
+   click lands on whatever window is under the pointer whether it
+   is focused or not, and focuses it as a side effect, so
+   `windowraise` (restack only, no focus request, no attention
+   bell) is all the preparation a click needs — and KWin refuses
+   `windowactivate` while the user is busy, which was the
+   dozens-of-seconds wait the old flow spent on activation. The
+   shared cross-account spacing stamp applies before this click
    (see below). If the window is already past the login size when
    first seen, the sequence resolves as `launched` with no click.
 2. **First 2FA click**: at `GW2_2FA_DISMISS_DELAY_SECS` (default
@@ -324,19 +332,46 @@ IN click and there is nothing to re-verify:
    the two-factor button once more (same primitive, same offset),
    then wait up to `GW2_LOGIN_FINAL_WAIT_SECS` (default 10 s) for
    the main window.
-5. **Resolution**: main window detected → `launched`; no main
-   window after the sequence (bounded at click + delay + autoplay
-   + final, 18 s with defaults) → `failed: no main window after
-   login sequence`, logged as a failure. Either way the status file
-   is written exactly once and the queue gate releases. A click
-   whose target is covered by another window is skipped, not
-   forced — the sequence continues and the final check decides.
+5. **LOG IN retry**: if the final wait expires with no main window,
+   the sequence does ONE more LOG IN click (fresh geometry + size
+   gate + stacking check + deferral, as in step 1) and runs the
+   timing a second time — post-login delay, 2FA click, autoplay
+   wait, final wait. A first click can be swallowed by the window
+   manager for focusing, or stolen by the user's mouse, and there
+   is no signal distinguishing the login screen from the two-factor
+   screen, so the two-factor clicks of the first cycle may have
+   fired at empty login-screen background; the retry is the only
+   way to find out. A deferred retry does not consume it. If the
+   retry click itself is refused (covered, moved, unreadable), the
+   sequence fails immediately, naming the refusal. Two cycles are
+   ~36 s plus hunt time with defaults, inside the queue's 90 s
+   gate timeout.
+6. **Resolution**: main window detected → `launched`; no main
+   window after the second cycle → `failed: no main window after
+   login sequence (retried LOG IN once)`, logged as a failure. On
+   failure the login window is parked — best-effort `xdotool
+   windowlower` on the last-seen window id, so a failed login
+   window drops below the next accounts' windows instead of
+   covering their two-factor buttons (the 2026-12-04 cascade: one
+   failure bred the next three). A failed lower never fails the
+   resolve. Either way the status file is written exactly once and
+   the queue gate releases. A click whose target is covered by
+   another window is skipped, not forced — the sequence continues
+   and the final check decides.
 
 The shared click primitive (`_click_at`, in `login_click.py`,
 used by both `click_login_button` and `click_2fa_button`):
 fresh geometry, size gate where applicable (login-size gate ONLY
-for the LOG IN click), `windowraise`, stacking check, pointer
-save/restore, real mouse click. The stacking check (`_find_coverer`)
+for the LOG IN click), `windowraise`, stacking check, one
+invocation (`mousemove --sync X Y click 1`), pointer
+save/restore. After the click the pointer is read once: a pointer
+far from the click point (more than `MOUSE_MOVE_TOLERANCE_PX`,
+5 px, on either axis) means the click may have been stolen, and
+the reason says so. The restore is conditional: the pointer is
+moved back to where it was before the click ONLY when it is still
+at the click point — if the user moved it during the click,
+restoring would yank their cursor back, so the restore is skipped
+and the reason says so. The stacking check (`_find_coverer`)
 reads the root window's `_NET_CLIENT_LIST_STACKING` (EWMH,
 bottom-to-top) immediately before the click and walks down from
 the top to the game window; the first window above the game window
@@ -359,6 +394,22 @@ this way; the raise and the later clicks still bound that case.
   the last recorded LOG IN click across accounts (shared stamp
   `<runtime>/.last-login-click`, wall clock) before clicking, and
   records its own click afterwards.
+* **Mouse-activity deferral**: before every click the sequence
+  samples the pointer (`get_mouse_location`) and keeps the last
+  sample. If the pointer moved more than `MOUSE_MOVE_TOLERANCE_PX`
+  (5 px) on either axis since the last sample, the click is skipped
+  this step — the human log gets a deduped "not yet" line, the
+  trace gets the raw signal — and retried on the next hunt
+  iteration, once the pointer is still again. The existing phase
+  structure already handles deferred two-factor clicks; a deferred
+  LOG IN click shifts the schedule (the 3 s / 5 s / 10 s waits
+  anchor to the LOG IN click), and a deferred retry does not
+  consume the retry. The first sample has no baseline and counts
+  as idle, so the very first LOG IN click cannot be deferred; an
+  unreadable pointer fails open (idle). **Known residual**:
+  pointer-motion detection cannot see a user who moves the mouse
+  and stops exactly between samples — the post-click pointer check
+  above is the backstop for that.
 * **Logging**: every click is logged; "not yet" reasons log only
   when the reason changes, so the per-account log stays terse.
   Supervisor messages — including the auto-click lines — go to the
@@ -367,12 +418,43 @@ this way; the raise and the later clicks still bound that case.
   it tails each running account's log file from a stored byte
   offset, matches supervisor lines by prefix ("Auto-click…",
   "Found game window…", "Skipped window…", "Window placement…",
-  "2FA dismiss…"), and re-reads from 0 when the file shrinks (the
-  supervisor restarts the log per launch attempt), so each line is
-  mirrored exactly once and no game/Proton output ever reaches the
-  GUI log. A failure carries its reason in the login-status file,
-  so the Event log reads "failed: no main window after login
-  sequence" instead of just "failed".
+  "Warning: stored placement…", "2FA dismiss…"), and re-reads from
+  0 when the file shrinks (the supervisor restarts the log per
+  launch attempt), so each line is mirrored exactly once and no
+  game/Proton output ever reaches the GUI log. A failure carries
+  its reason in the login-status file, so the Event log reads
+  "failed: no main window after login sequence (retried LOG IN
+  once)" instead of just "failed".
+* **Trace** (`trace.py`, `<runtime>/<name>.trace.jsonl`): one JSON
+  object per line, appended across launches (the `launch` event,
+  with the game pid, delimits launches), millisecond wall-clock
+  timestamps (`ts`) plus a monotonic clock (`mono`), so a line
+  correlates with the human log and with the other events in the
+  same launch. Events: `launch{pid}`, `window_found{wid, geom}`,
+  `renamed{wid}`, `placement_applied{target, actual_after}` (the
+  target is the stored placement from settings.json — a shared
+  slot is visible here), `click_attempt{kind, point, geom,
+  pointer_before, pointer_after, coverer, outcome, reason,
+  restore_skipped}`, `click_skipped{kind, reason, pointer_delta}`,
+  `user_active{pointer_delta}`, `size_transition{from, to}`,
+  `main_window{geom}`, `status{outcome, reason}`,
+  `gate_released{outcome}`. The trace never dedups: every skip
+  attempt is recorded with its reason and timestamp, which is
+  what the human log's dedup hides. The writer opens lazily and
+  never raises — a failed append must not take down a launch.
+  The trace is additional to the human log, never a replacement.
+* **Duplicate-placement warning**: at prepare time, after reading
+  this account's stored placement, the supervisor scans
+  `settings.json`'s `window_placements` for other accounts whose
+  stored placement is within 8 px (x/y) and logs a warning naming
+  them ("Warning: stored placement for <name> collides with
+  <other>'s stored placement"). Placements are captured one
+  account at a time from the live window position, so two accounts
+  at the same spot were captured while the windows were stacked —
+  and every later launch then puts both windows on the same slot.
+  The warning surfaces that data bug in the log itself; it does
+  not change the placement (re-capturing at distinct grid cells is
+  the fix).
 
 
 ## Single instance

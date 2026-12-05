@@ -21,6 +21,8 @@ ever reaches the GUI log:
   "Skipped non-game window ..." — the hunt (supervisor.py).
 * "Window placement ..." — drift-correction stops.
 * "Warning: xdotool never saw ..." — the Wayland-blind warning.
+* "Warning: stored placement ..." — a stored placement that
+  collides with another account's (supervisor.py).
 * "2FA dismiss ..." — the post-login prompt dismiss.
 
 The tailer is offset-based: each call returns the new supervisor
@@ -45,6 +47,7 @@ SUPERVISOR_LOG_PREFIXES = (
     "Skipped non-game window",
     "Window placement",
     "Warning: xdotool never saw",
+    "Warning: stored placement",
     "2FA dismiss",
 )
 
