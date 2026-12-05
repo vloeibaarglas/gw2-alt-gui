@@ -23,6 +23,7 @@ def test_prefixes_cover_the_supervisor_lines():
         "Skipped non-game window",
         "Window placement",
         "Warning: xdotool never saw",
+        "Warning: stored placement",
         "2FA dismiss",
     }
 

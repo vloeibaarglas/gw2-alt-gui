@@ -5,6 +5,7 @@ import gw2_alt_gui.placement as placement
 from gw2_alt_gui.placement import (
     clear_window_placement,
     find_account_window,
+    find_placement_collisions,
     get_window_placement,
     parse_window_geometry,
     set_window_placement,
@@ -56,6 +57,45 @@ def test_placement_rejects_bad_shapes():
     bad = {"window_placements": {"a": {"x": 0, "y": 0, "width": 0, "height": 540}}}
     assert get_window_placement(bad, "a") is None
     assert get_window_placement({"window_placements": "nope"}, "a") is None
+
+
+def test_find_placement_collisions_names_same_slot():
+    # Two accounts whose stored placements are the same spot — the
+    # 2026-12-04 shared-slot data bug — are named, not silently
+    # stacked.
+    settings = {"window_placements": {
+        "alt1": {"x": 2566, "y": 1028, "width": 1120, "height": 976},
+        "alt3": {"x": 2566, "y": 1028, "width": 1120, "height": 976},
+        "alt2": {"x": 100, "y": 50, "width": 1120, "height": 976},
+    }}
+    geom = {"x": 2566, "y": 1028, "width": 1120, "height": 976}
+    assert find_placement_collisions(settings, "alt1", geom) == ["alt3"]
+
+
+def test_find_placement_collisions_within_tolerance():
+    # Within 8 px on both axes counts as the same slot (a KWin
+    # cascade nudge, not a distinct cell); 9 px out does not.
+    settings = {"window_placements": {
+        "alt1": {"x": 2566, "y": 1028, "width": 1120, "height": 976},
+        "near": {"x": 2574, "y": 1020, "width": 1120, "height": 976},
+        "far": {"x": 2575, "y": 1028, "width": 1120, "height": 976},
+    }}
+    geom = {"x": 2566, "y": 1028, "width": 1120, "height": 976}
+    assert find_placement_collisions(settings, "alt1", geom) == ["near"]
+
+
+def test_find_placement_collisions_ignores_self_and_bad_shapes():
+    settings = {"window_placements": {
+        "alt1": {"x": 0, "y": 0, "width": 1120, "height": 976},
+        "broken": {"x": 0},
+        "other": {"x": "nope", "y": 0, "width": 1120, "height": 976},
+    }}
+    geom = {"x": 0, "y": 0, "width": 1120, "height": 976}
+    assert find_placement_collisions(settings, "alt1", geom) == []
+    assert find_placement_collisions({}, "alt1", geom) == []
+    assert find_placement_collisions({"window_placements": "nope"},
+                                     "alt1", geom) == []
+    assert find_placement_collisions(settings, "alt1", None) == []
 
 
 # Item 1 — find_account_window uses the anchored "^Guild Wars 2 - <name>$"

@@ -190,18 +190,30 @@ size (1120x976): click LOG IN, wait `GW2_2FA_DISMISS_DELAY_SECS`
 (default 3 s), click the two-factor prompt's REMIND ME LATER button,
 wait `GW2_2FA_AUTOPLAY_WAIT_SECS` (default 5 s) for the main game
 window, and if it has not appeared, click the two-factor button once
-more and wait up to `GW2_LOGIN_FINAL_WAIT_SECS` (default 10 s). That
-is all it does: no typing, no stored credentials, real mouse clicks
-only. The clicks are purely geometric — window measurement plus a
-fixed offset. No screenshot and no image matching, so there is
-nothing to calibrate and no matching step to fail on a multi-account
-launch. Supervisor messages — including every auto-click step — go
-to the terminal, are appended to the per-account log
-`~/.cache/gw2alts/<account>.log`, and are mirrored into the GUI Event
-log (View → Event log) by the status poll, so the log shows the
-steps, not just "Starting" and "login phase resolved". A failure
-names its reason there, and a game that exits before its login
-resolves names its exit code. How it works, in full, is in
+more and wait up to `GW2_LOGIN_FINAL_WAIT_SECS` (default 10 s). If
+the main window still has not appeared, the sequence makes ONE more
+LOG IN click and runs the timing a second time — a first click can
+be swallowed by the window manager for focusing, or stolen by the
+user's own mouse, and size can never tell the login screen from the
+two-factor screen, so a second attempt is the only way to find out.
+That is all it does: no typing, no stored credentials, real mouse
+clicks only. The clicks are purely geometric — window measurement
+plus a fixed offset. No screenshot and no image matching, so there
+is nothing to calibrate and no matching step to fail on a
+multi-account launch. Before every click the supervisor samples the
+pointer: if it moved since the last sample, the click is skipped
+this step and retried on the next hunt iteration, so using the mouse
+while accounts launch does not steal clicks. Supervisor messages —
+including every auto-click step — go to the terminal, are appended
+to the per-account log `~/.cache/gw2alts/<account>.log`, and are
+mirrored into the GUI Event log (View → Event log) by the status
+poll, so the log shows the steps, not just "Starting" and "login
+phase resolved". A failure names its reason there, and a game that
+exits before its login resolves names its exit code. Every click
+decision is also written, with millisecond timestamps, to a
+per-account trace `~/.cache/gw2alts/<account>.trace.jsonl` — the
+human log dedupes repeated skip lines, the trace records every
+attempt. How it works, in full, is in
 [ARCHITECTURE.md](ARCHITECTURE.md#auto-click-log-in).
 
 The login and the two-factor prompt are the same window, at the same
@@ -224,6 +236,19 @@ click is the safety net. The clicks never activate the window
 the pointer whether it is focused or not, and the click focuses it
 as a side effect. If a click's target is covered by another window,
 that click is skipped and the sequence continues to the final check.
+If the user is moving the mouse when a click is due, the click is
+deferred to the next hunt iteration instead — the move and the click
+are a single `xdotool` invocation, so there is no gap for the user's
+mouse to interpose in, and after the click the pointer is read back:
+a pointer far from the click point is logged as a possibly stolen
+click, and the pointer is only restored to where it was before the
+click when it is still at the click point (a moved pointer is left
+where the user put it). A failed login window is lowered
+(`windowlower`) so it cannot cover the next account's two-factor
+button, and a stored placement that collides with another account's
+— the windows were captured while stacked — is warned about by name
+in the log, so the shared-slot data bug surfaces where the launch
+is prepared.
 The login phase resolves when the sequence ends: `launched` when a
 main window appears, `failed` when it does not — the status is
 written exactly once, and the queue gate releases either way.

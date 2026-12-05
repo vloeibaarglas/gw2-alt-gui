@@ -69,14 +69,35 @@ Safety invariants — a click is never a guess:
   click, then a wait (GW2_2FA_AUTOPLAY_WAIT_SECS, default 5 s) for
   the window to disappear; if it is still there, the 2FA click
   again, then a bounded final wait (GW2_LOGIN_FINAL_WAIT_SECS,
-  default 10 s) for the main window. The login window and the 2FA
-  screen are the SAME 1120x976 window, so size can never verify the
+  default 10 s) for the main window. If the final wait expires
+  with no main window, the sequence tries ONE more LOG IN click
+  (a first click can be swallowed by the window manager for
+  focusing, or stolen by the user's mouse — size can never tell
+  the login screen from the 2FA screen, so a second attempt is the
+  only way to find out) and runs one second cycle from there; only
+  then does it log a failure. The login window and the 2FA screen
+  are the SAME 1120x976 window, so size can never verify the
   login — the sequence is the only way without visual inspection,
   and there is none here: no screenshot, no pixel check, no OCR, no
   template. Launched means a window for this account whose size is
   NOT the login size; anything else after the sequence is a logged
   failure.
-* The pointer position is saved before each click and restored after.
+* The pointer position is saved before each click and restored
+  after — but only when the pointer is still where the click put
+  it. If the user moved the mouse during the click, the restore is
+  skipped: restoring would yank their cursor back to where it was
+  before the click. A click is also deferred entirely when the
+  pointer moved since the last sample (see below).
+* Mouse-activity deferral: before every click the sequence samples
+  the pointer. A move of more than MOUSE_MOVE_TOLERANCE_PX (5 px)
+  since the last sample means the user is using the mouse, so the
+  click is skipped this step and retried on the next hunt
+  iteration — a click stolen by the user's mouse is worse than a
+  click delayed by two seconds. The mousemove and the click go in
+  a single xdotool invocation, so there is no process-spawn gap
+  for the user's mouse to interpose in, and the pointer is read
+  once after the click: a pointer far from the click point means
+  the click may have been stolen, and the reason says so.
 * Everything is behind GW2_AUTO_CLICK_LOGIN (default off).
 
 The 2FA signup prompt ("REMIND ME LATER") is the second click in
@@ -108,7 +129,10 @@ Known residuals, only a live run settles them: the first click on
 a just-raised window may be swallowed by the window manager for
 focusing, so the game may need the sequence's later clicks to land;
 and the 2FA click position at login size (427, 577 relative) is
-offset math only until it lands on REMIND ME LATER live.
+offset math only until it lands on REMIND ME LATER live. Pointer
+motion detection cannot see a user who moves the mouse and stops
+exactly between two samples — the post-click pointer check is the
+backstop for that.
 """
 import os
 import re
@@ -153,6 +177,24 @@ AUTOPLAY_WAIT_SECS = 5.0
 # for the main window before logging a failure
 # (GW2_LOGIN_FINAL_WAIT_SECS, default 10 s).
 FINAL_WAIT_SECS = 10.0
+
+# Pointer movement that counts as "the user is using the mouse":
+# more than this (px, Chebyshev distance) since the last sample
+# defers a click, and a pointer further than this from the click
+# point after a click means the click may have been stolen. 5 px
+# is above xdotool's rounding noise and below any deliberate mouse
+# move. The sequence's deferral samples the pointer before every
+# click; the shared click primitive reads it again after the click.
+MOUSE_MOVE_TOLERANCE_PX = 5
+
+
+def _pointer_delta(a, b):
+    """(dx, dy) between two (x, y) pointer positions. Callers
+    compare max(delta) against the tolerance — a move of a few px
+    on either axis is the user's mouse; a move on one axis only is
+    still a move. The tuple (not a scalar) is what the deferral
+    log and the trace record, so a skip names the actual motion."""
+    return (abs(a[0] - b[0]), abs(a[1] - b[1]))
 
 
 def is_login_size(geom):
@@ -453,21 +495,68 @@ def _find_coverer(wid, sx, sy):
     return None
 
 
-def _click_at(wid, geom, sx, sy, button_label):
+def _skipped_click(trace, kind, reason):
+    """(False, reason) for a click that never reached the pointer,
+    traced as a skip. The sequence's human log dedupes repeated skip
+    reasons, so the trace is the only place every attempt appears —
+    a pre-click refusal (window moved, geometry unreadable) is
+    recorded here, never silently. A covered button is NOT recorded
+    here: the primitive below already recorded it as a click_attempt
+    with outcome "covered"."""
+    if trace is not None:
+        trace.emit("click_skipped", kind=kind, reason=reason,
+                   pointer_delta=None)
+    return False, reason
+
+
+def _park_window(wid):
+    """Best-effort windowlower: drop a failed login window below the
+    other windows so it stops covering the next accounts' 2FA
+    buttons (the 2026-12-04 cascade: a failed window at the shared
+    placement slot covered every later account's 2FA click). Never
+    raises; a failed lower must not fail the resolve."""
+    try:
+        run_cmd(["xdotool", "windowlower", str(wid)], check=False)
+    except Exception:
+        pass
+
+
+def _click_at(wid, geom, sx, sy, button_label, trace=None):
     """One real-pointer click at (sx, sy) in window `wid`. Shared by
     the LOG IN click and the 2FA click.
 
     Raise first (see _raise_window — a restack, no focus request),
     then the stacking check on the exact point about to be clicked
     (see _find_coverer): a real pointer click lands on whatever is
-    topmost there. Then the click itself (mousemove --sync + click 1
-    — real XTEST input, not a synthetic window event, not Enter),
-    with the pointer saved before and restored after. Returns
-    (True, reason) when the click happened, else (False, reason) — a
-    covered button is a skip, not a failure. `geom` is the geometry
-    the point was computed from, for the reason line. Never raises
+    topmost there. Then the click itself: ONE xdotool invocation
+    (`mousemove --sync X Y click 1` — real XTEST input, not a
+    synthetic window event, not Enter). Two separate invocations
+    used to leave a process-spawn gap in which the user's own mouse
+    movement could interpose and steal the click, while the log
+    still claimed the intended point. After the click the pointer
+    is read once: a pointer far from the click point means the
+    click may have been stolen, and the reason says so.
+
+    The pointer is saved before the click and restored after — but
+    only when it is still where the click put it. If the user moved
+    the mouse during the click, restoring would yank their cursor
+    back to where it was before the click, so the restore is
+    skipped instead (and the reason says so). When the button is
+    covered no mousemove ever happens, so there is nothing to
+    restore. Returns (True, reason) when the click happened, else
+    (False, reason) — a covered button is a skip, not a failure.
+    `geom` is the geometry the point was computed from, for the
+    reason line. The attempt is traced (click_attempt) when a
+    tracer is passed; an unexpected failure of the primitive itself
+    is traced with outcome "error" and then re-raised. Never raises
     for expected failures."""
     mouse_before = get_mouse_location()
+    clicked = False
+    reason = ""
+    coverer = None
+    pointer_after = None
+    restore_skipped = False
+    error = None
     try:
         _raise_window(wid)
         coverer = _find_coverer(wid, sx, sy)
@@ -475,24 +564,60 @@ def _click_at(wid, geom, sx, sy, button_label):
             cover_wid, cover_name = coverer
             who = (f"{cover_name!r} (window {cover_wid})"
                    if cover_name else f"window {cover_wid}")
-            return False, (f"{button_label} button covered by {who}; "
-                           "will retry")
-        run_cmd(["xdotool", "mousemove", "--sync", str(sx), str(sy)],
-                check=False)
-        run_cmd(["xdotool", "click", "1"], check=False)
-        return True, (f"clicked at ({sx}, {sy}) "
+            reason = (f"{button_label} button covered by {who}")
+        else:
+            run_cmd(["xdotool", "mousemove", "--sync", str(sx),
+                     str(sy), "click", "1"], check=False)
+            clicked = True
+            pointer_after = get_mouse_location()
+            reason = (f"clicked at ({sx}, {sy}) "
                       f"[window {_geom_summary(geom)}]")
+            if (pointer_after is not None
+                    and max(_pointer_delta(pointer_after, (sx, sy)))
+                    > MOUSE_MOVE_TOLERANCE_PX):
+                reason += (f"; pointer at {pointer_after} after click "
+                           "— click may have been stolen")
+    except Exception as exc:  # xdotool vanished mid-click, etc.
+        error = exc
     finally:
-        if mouse_before is not None:
-            try:
-                run_cmd(["xdotool", "mousemove",
-                         str(mouse_before[0]), str(mouse_before[1])],
-                        check=False)
-            except Exception:
-                pass
+        if clicked and mouse_before is not None:
+            pointer_now = get_mouse_location()
+            if (pointer_now is not None
+                    and max(_pointer_delta(pointer_now, (sx, sy)))
+                    <= MOUSE_MOVE_TOLERANCE_PX):
+                try:
+                    run_cmd(["xdotool", "mousemove",
+                             str(mouse_before[0]),
+                             str(mouse_before[1])], check=False)
+                except Exception:
+                    pass
+            else:
+                restore_skipped = True
+    if error is not None:
+        if trace is not None:
+            trace.emit("click_attempt", kind=button_label,
+                       point=[sx, sy], geom=dict(geom),
+                       pointer_before=mouse_before,
+                       pointer_after=pointer_after,
+                       coverer=(list(coverer) if coverer is not None
+                                else None),
+                       outcome="error", reason=f"click failed: {error}",
+                       restore_skipped=restore_skipped)
+        raise error
+    if restore_skipped:
+        reason += "; pointer restore skipped (user moved the mouse)"
+    if trace is not None:
+        trace.emit("click_attempt", kind=button_label, point=[sx, sy],
+                   geom=dict(geom), pointer_before=mouse_before,
+                   pointer_after=pointer_after,
+                   coverer=(list(coverer) if coverer is not None
+                            else None),
+                   outcome="clicked" if clicked else "covered",
+                   reason=reason, restore_skipped=restore_skipped)
+    return clicked, reason
 
 
-def click_login_button(wid, name):
+def click_login_button(wid, name, trace=None):
     """One geometric LOG IN click in window `wid`, no activation.
     Returns (clicked, reason); the reason names the window geometry
     the click coordinates were derived from, so the log can check
@@ -508,14 +633,18 @@ def click_login_button(wid, name):
     login window and freshly measured. No verification afterwards —
     the login window and the 2FA screen are the same size, so there
     is nothing to poll for; the sequence's later steps decide the
-    outcome."""
+    outcome. A refusal before the pointer is traced as a skip
+    (the trace never dedups); a covered button is traced by
+    _click_at itself."""
     if not shutil.which("xdotool"):
-        return False, "xdotool is missing"
+        return _skipped_click(trace, "LOG IN", "xdotool is missing")
     geom = _window_geometry(wid)
     if geom is None:
-        return False, "could not read window geometry"
+        return _skipped_click(trace, "LOG IN",
+                              "could not read window geometry")
     if not is_login_size(geom):
-        return False, (
+        return _skipped_click(
+            trace, "LOG IN",
             f"window is {geom['width']}x{geom['height']}, not the "
             f"{LOGIN_WINDOW_WIDTH}x{LOGIN_WINDOW_HEIGHT} login "
             "window")
@@ -527,18 +656,20 @@ def click_login_button(wid, name):
     # instead.
     fresh = _window_geometry(wid)
     if fresh is None:
-        return False, "could not re-read window geometry"
+        return _skipped_click(trace, "LOG IN",
+                              "could not re-read window geometry")
     if any(abs(fresh[k] - geom[k]) > GEOMETRY_TOLERANCE_PX
            for k in ("x", "y", "width", "height")):
-        return False, (
+        return _skipped_click(
+            trace, "LOG IN",
             f"window moved during match (geometry {_geom_summary(geom)} "
-            f"-> {_geom_summary(fresh)}); will retry")
+            f"-> {_geom_summary(fresh)})")
     geom = fresh
     sx, sy = click_point(geom)
-    return _click_at(wid, geom, sx, sy, "LOG IN")
+    return _click_at(wid, geom, sx, sy, "LOG IN", trace=trace)
 
 
-def click_2fa_button(wid, offset_frac, name):
+def click_2fa_button(wid, offset_frac, name, trace=None):
     """One click on the two-factor signup prompt's REMIND ME LATER
     button in window `wid`, no activation. `offset_frac` is the
     button centre as (x, y) fractions of the 1204x584 reference
@@ -559,14 +690,17 @@ def click_2fa_button(wid, offset_frac, name):
     the window's top-left corner and scaled by height only — never
     a width fraction of the live window."""
     if offset_frac is None:
-        return False, "button offset not configured"
+        return _skipped_click(trace, "REMIND ME LATER",
+                              "button offset not configured")
     if not shutil.which("xdotool"):
-        return False, "xdotool is missing"
+        return _skipped_click(trace, "REMIND ME LATER",
+                              "xdotool is missing")
     geom = _window_geometry(wid)
     if geom is None:
-        return False, "could not read window geometry"
+        return _skipped_click(trace, "REMIND ME LATER",
+                              "could not read window geometry")
     sx, sy = two_fa_click_point(geom, offset_frac)
-    return _click_at(wid, geom, sx, sy, "REMIND ME LATER")
+    return _click_at(wid, geom, sx, sy, "REMIND ME LATER", trace=trace)
 
 
 def auto_click_config(launcher):
@@ -581,47 +715,72 @@ def auto_click_config(launcher):
 class LoginSequence:
     """Jerry's straight-line login sequence for one launch attempt.
 
-    No activation, no verification, no retries of the LOG IN click —
-    the sequence is: LOG IN click → wait `post_login_delay_secs` →
-    2FA click → wait `autoplay_wait_secs` → 2FA click again if the
-    window is still there → wait `final_wait_secs` → launched if a
+    No activation, no verification — the sequence is: LOG IN click
+    → wait `post_login_delay_secs` → 2FA click → wait
+    `autoplay_wait_secs` → 2FA click again if the window is still
+    there → wait `final_wait_secs` → if no main window, ONE more
+    LOG IN click and one second cycle from there → launched if a
     main window appears, else a logged failure. `step(wid, now,
     prepare=None)` advances it one hunt iteration and returns
     (outcome, reason): (None, None) while running, ("launched",
     reason) when the main window appears, ("failed", reason) when
-    the final wait expires with no main window. `done` is True once
-    an outcome is returned. `prepare(wid)` — the supervisor's
-    launch-behind rename + placement — is called once, immediately
-    before the LOG IN click.
+    the final wait expires with no main window (after the retry).
+    `done` is True once an outcome is returned. `prepare(wid)` —
+    the supervisor's launch-behind rename + placement — is called
+    once, immediately before the LOG IN click.
+
+    Mouse-activity deferral: before every click the sequence
+    samples the pointer; a move of more than
+    MOUSE_MOVE_TOLERANCE_PX since the last sample means the user is
+    using the mouse, so the click is skipped this step and retried
+    on the next hunt iteration. A deferred LOG IN click just shifts
+    the schedule (the waits anchor to the LOG IN click); a deferred
+    2FA click retries inside its window. The first sample has no
+    baseline and counts as idle; an unreadable pointer fails open.
 
     The waits are schedule-based from the LOG IN click: the first
     2FA click is due at click + delay and is retried each step
     until it lands or click + delay + autoplay passes (then the
     second click is due); the second 2FA click is attempted once,
     and the final wait runs to click + delay + autoplay + final.
-    The whole sequence is bounded at delay + autoplay + final after
-    the LOG IN click. A step that finds the window already past
-    login size resolves as launched without any click — the game got
-    there on its own (auto-play fired before the supervisor
-    noticed). A LOG IN click that keeps being skipped (covered
-    button) retries while the game lives — a covered point is a
-    "not yet", and the queue's gate timeout is the backstop for the
-    queue; the old 120 s deadline gave up and left the account at
-    the login screen anyway, which was no better.
+    One cycle is bounded at delay + autoplay + final after the LOG
+    IN click; two cycles are bounded at twice that (36 s with
+    defaults), inside the queue's 90 s gate timeout. A step that
+    finds the window already past login size resolves as launched
+    without any click — the game got there on its own (auto-play
+    fired before the supervisor noticed). A LOG IN click that keeps
+    being skipped (covered button) retries while the game lives —
+    a covered point is a "not yet", and the queue's gate timeout is
+    the backstop for the queue; the old 120 s deadline gave up and
+    left the account at the login screen anyway, which was no
+    better.
+
+    On a failed resolve the login window is parked (`windowlower`)
+    so it drops below the next accounts' windows instead of
+    covering their 2FA buttons — the 2026-12-04 cascade, where one
+    failed account's window at the shared placement slot covered
+    every later account's 2FA click.
 
     "Main window" is decided on size alone: a window for this
     account (the supervisor's hunt already matched pattern +
     cmdline ancestry) whose size is NOT the login size. A window
     that vanishes between the hunt and the geometry read is not
     proof of anything — the step waits for the next iteration.
+
+    `trace` is an optional TraceWriter (see trace.py): every click
+    decision is traced there with millisecond timestamps and never
+    deduped — the human log's deduped "not yet" lines hid the
+    2026-12-04 run's 16 s found-to-click gaps.
     """
 
     def __init__(self, name, post_login_delay_secs=None,
                  autoplay_wait_secs=None, final_wait_secs=None,
                  dismiss_2fa=True, two_fa_offset_frac=None,
-                 spacing_dir=None, spacing_secs=None, log=print):
+                 spacing_dir=None, spacing_secs=None, log=print,
+                 trace=None):
         self.name = name
         self.log = log
+        self.trace = trace
         self.dismiss_2fa = dismiss_2fa
         self.two_fa_offset_frac = two_fa_offset_frac
         self.spacing_dir = spacing_dir
@@ -642,12 +801,61 @@ class LoginSequence:
         self._logged_2fa_off = False
         self._logged_2fa_no_offset = False
         self._skipped = []
+        self._last_pointer = None
+        self._retried_login = False
+        self._last_geom = None
+        self._last_wid = None
 
     def _log(self, message):
         try:
             self.log(message)
         except Exception:
             pass
+
+    def _emit(self, event, **fields):
+        """One trace event; a no-op without a tracer."""
+        if self.trace is not None:
+            self.trace.emit(event, **fields)
+
+    def _pointer_active(self):
+        """(active, delta) — True when the pointer moved more than
+        MOUSE_MOVE_TOLERANCE_PX since the last sample. The first
+        sample has no baseline and counts as idle. The sample is
+        updated on every call, so a user who stops moving is idle
+        on the next step. An unreadable pointer fails open (idle):
+        a click the supervisor cannot see the user for is better
+        than a sequence wedged by a broken pointer read."""
+        pos = get_mouse_location()
+        if pos is None:
+            return False, None
+        if self._last_pointer is None:
+            self._last_pointer = pos
+            return False, (0, 0)
+        delta = _pointer_delta(pos, self._last_pointer)
+        self._last_pointer = pos
+        return max(delta) > MOUSE_MOVE_TOLERANCE_PX, delta
+
+    def _defer(self, kind, reason, delta):
+        """Record a mouse-activity deferral: the human log gets the
+        deduped "not yet" line, the trace gets the raw signal and
+        the skipped click, every time (no dedup). `kind` is the
+        button label ("LOG IN" / "REMIND ME LATER"), matching the
+        click_attempt events for the same button. Returns False —
+        the caller's "skipped but retryable" value."""
+        if kind == "LOG IN":
+            skip_label = "LOG IN"
+            log_line = (f"Auto-click LOG IN not yet for {self.name}: "
+                        f"{reason}.")
+        else:  # REMIND ME LATER
+            skip_label = "2FA"
+            log_line = (f"2FA dismiss not done for {self.name}: "
+                        f"{reason}.")
+        self._skipped.append(f"{skip_label} click skipped: {reason}")
+        self._emit("user_active", pointer_delta=delta)
+        self._emit("click_skipped", kind=kind, reason=reason,
+                   pointer_delta=delta)
+        self._log_skip(log_line)
+        return False
 
     def _log_skip(self, message):
         """Log a skip reason only when it changes, so the
@@ -656,18 +864,30 @@ class LoginSequence:
             self._last_skip_reason = message
             self._log(message)
 
-    def _resolve(self, outcome, reason):
+    def _resolve(self, outcome, reason, wid=None):
         self.done = True
         self.phase = "done"
         self.outcome = outcome
         self.reason = reason
+        # The resolution event: the supervisor's write_status emits
+        # status + gate_released for the queue; this one is the
+        # sequence's own record, with the same outcome/reason.
+        self._emit("status", outcome=outcome, reason=reason)
+        if outcome == "failed" and wid is not None:
+            # Park the failed login window below the others so it
+            # cannot cover the next accounts' 2FA buttons; a
+            # failed lower never fails the resolve.
+            _park_window(wid)
+            self._log(f"Auto-click parking failed login window for "
+                      f"{self.name} (windowlower).")
         return outcome, reason
 
     def _try_2fa_click(self, wid):
         """One 2FA click attempt. Returns True when it landed, False
-        when it was skipped but retryable (covered), None when the
-        dismiss is disabled outright (flag off / offset unconfigured
-        — logged once, never retried)."""
+        when it was skipped but retryable (covered, or the user is
+        using the mouse), None when the dismiss is disabled outright
+        (flag off / offset unconfigured — logged once, never
+        retried)."""
         if not self.dismiss_2fa:
             if not self._logged_2fa_off:
                 self._logged_2fa_off = True
@@ -680,8 +900,14 @@ class LoginSequence:
                 self._log("2FA dismiss disabled: button offset not "
                           "configured.")
             return None
+        active, delta = self._pointer_active()
+        if active:
+            reason = (f"user is using the mouse (pointer moved "
+                      f"{delta} px); will retry")
+            self._defer("REMIND ME LATER", reason, delta)
+            return False
         clicked, reason = click_2fa_button(
-            wid, self.two_fa_offset_frac, self.name)
+            wid, self.two_fa_offset_frac, self.name, trace=self.trace)
         if clicked:
             self._log(f"2FA dismiss clicked for {self.name}: {reason}.")
             return True
@@ -692,6 +918,8 @@ class LoginSequence:
 
     def _failure_reason(self):
         detail = "no main window after login sequence"
+        if self._retried_login:
+            detail += " (retried LOG IN once)"
         seen = []
         for entry in self._skipped:
             if entry not in seen:
@@ -709,23 +937,41 @@ class LoginSequence:
         if self.done:
             return self.outcome, self.reason
         geom = _window_geometry(wid) if wid is not None else None
+        if geom is not None:
+            if (self._last_geom is not None
+                    and (geom["width"] != self._last_geom["width"]
+                         or geom["height"] != self._last_geom["height"])):
+                self._emit("size_transition",
+                           **{"from": dict(self._last_geom),
+                              "to": dict(geom)})
+            self._last_geom = dict(geom)
+            self._last_wid = wid
         if geom is not None and not is_login_size(geom):
             # The game is past the login screen — either it got
             # there on its own, or a click landed and auto-play
             # fired. Either way the login phase is resolved.
+            self._emit("main_window", geom=dict(geom))
             self._log(f"Auto-click launched for {self.name}: main "
                       f"window is now {geom['width']}x{geom['height']}.")
             return self._resolve(
                 "launched",
-                f"main window is now {geom['width']}x{geom['height']}")
+                f"main window is now {geom['width']}x{geom['height']}",
+                wid)
         if self.phase == "login":
             if geom is None:
+                return None, None
+            active, delta = self._pointer_active()
+            if active:
+                reason = (f"user is using the mouse (pointer moved "
+                          f"{delta} px); will retry")
+                self._defer("LOG IN", reason, delta)
                 return None, None
             if prepare is not None:
                 prepare(wid)
             wait_login_click_spacing(self.spacing_dir,
                                      spacing_secs=self.spacing_secs)
-            clicked, reason = click_login_button(wid, self.name)
+            clicked, reason = click_login_button(
+                wid, self.name, trace=self.trace)
             if clicked:
                 record_login_click(self.spacing_dir)
                 self._clicked_mono = time.monotonic()
@@ -772,9 +1018,51 @@ class LoginSequence:
                 return None, None
             if now < self._final_deadline:
                 return None, None
+            if not self._retried_login:
+                # One more LOG IN click: the first may have been
+                # swallowed by the window manager for focusing, or
+                # stolen by the user's mouse — size can never tell
+                # the login screen from the 2FA screen, so a
+                # second attempt is the only way to find out.
+                # The retry itself runs in the next phase; the
+                # second cycle is bounded the same way as the
+                # first, so two cycles stay inside the queue's
+                # 90 s gate timeout.
+                self._retried_login = True
+                self.phase = "retry_login"
+                return self.step(wid, now, prepare)
             reason = self._failure_reason()
             self._log(f"Auto-click failed for {self.name}: {reason}.")
-            return self._resolve("failed", reason)
+            return self._resolve("failed", reason, wid)
+        if self.phase == "retry_login":
+            if geom is None:
+                return None, None
+            active, delta = self._pointer_active()
+            if active:
+                # A deferral does not consume the retry: the user
+                # is mid-gesture, so wait for the next step.
+                reason = (f"user is using the mouse (pointer moved "
+                          f"{delta} px); will retry")
+                self._defer("LOG IN", reason, delta)
+                return None, None
+            wait_login_click_spacing(self.spacing_dir,
+                                     spacing_secs=self.spacing_secs)
+            clicked, reason = click_login_button(
+                wid, self.name, trace=self.trace)
+            if clicked:
+                record_login_click(self.spacing_dir)
+                self._clicked_mono = time.monotonic()
+                self.phase = "wait_2fa"
+                self._log(f"Auto-click retrying LOG IN for "
+                          f"{self.name}: {reason}.")
+                return None, None
+            # Refused (covered / moved / unreadable): the retry was
+            # the last chance — fail now, naming the refusal.
+            self._skipped.append(f"LOG IN retry refused: {reason}")
+            detail = ("no main window after login sequence "
+                      f"(retried LOG IN once; retry refused: {reason})")
+            self._log(f"Auto-click failed for {self.name}: {detail}.")
+            return self._resolve("failed", detail, wid)
         return None, None
 
 

@@ -27,10 +27,13 @@ from .login_status import (
 from .placement import (
     PlacementDriftWatcher,
     apply_stored_placement,
+    find_placement_collisions,
     get_window_placement,
+    window_geometry,
 )
 from .proc import check_output_cmd, popen_cmd, run_cmd
 from .safety import validate_account_name
+from .trace import TraceWriter
 from .tracking import record_last_launched
 
 # Seconds between hunt-loop iterations. A module constant (not a
@@ -119,7 +122,7 @@ def _window_search_pattern(name):
     return f"^Guild Wars 2( - {re.escape(name)})?$"
 
 
-def _prepare_window(launcher, name, win_id, sup_log):
+def _prepare_window(launcher, name, win_id, sup_log, trace=None):
     """Launch-behind preparation, done only when the LOG IN click is
     due (or the feature is off): rename the window to
     "Guild Wars 2 - <name>", confirm the rename and record the
@@ -131,6 +134,11 @@ def _prepare_window(launcher, name, win_id, sup_log):
     the window is now only touched when the supervisor is about to
     click it. The hunt itself still starts at launch — finding the
     window early is fine; touching it early is what changed.
+
+    When a tracer is passed, the rename and the placement are
+    traced (the placement event carries the stored target and the
+    geometry read right after — the move is asynchronous, so the
+    window may still be in transit).
     """
     run_cmd(["xdotool", "set_window", "--name", f"Guild Wars 2 - {name}", win_id])
 
@@ -147,8 +155,15 @@ def _prepare_window(launcher, name, win_id, sup_log):
         renamed = ""
     if win_id in renamed.splitlines():
         record_last_launched(launcher.runtime_dir, name)
+        if trace is not None:
+            trace.emit("renamed", wid=win_id)
 
-    return apply_stored_placement(name, win_id)
+    placed = apply_stored_placement(name, win_id)
+    if placed and trace is not None:
+        target = get_window_placement(load_settings(), name)
+        trace.emit("placement_applied", target=target,
+                   actual_after=window_geometry(win_id))
+    return placed
 
 
 
@@ -164,6 +179,12 @@ def supervisor_main(name, config_data):
     """
     validate_account_name(name)
     launcher = GW2Launcher(config_data)
+    # Per-account JSONL trace (see trace.py): every click decision,
+    # window sighting, placement, and status, with millisecond
+    # timestamps. The writer opens lazily on the first emit and
+    # never raises, so creating it here — before the runtime dir
+    # exists — is safe.
+    tracer = TraceWriter(launcher.runtime_dir / f"{name}.trace.jsonl")
     pid_file = launcher.runtime_dir / f"{name}.pid"
     proc = None
     cleaned_up = False
@@ -228,6 +249,10 @@ def supervisor_main(name, config_data):
             return
         _status_written = True
         write_login_status(launcher.runtime_dir, name, outcome, reason)
+        # The status file write IS the gate release: the queue
+        # reads the file to start the next account.
+        tracer.emit("status", outcome=outcome, reason=reason)
+        tracer.emit("gate_released", outcome=outcome)
 
     clear_login_status(launcher.runtime_dir, name)
 
@@ -278,6 +303,8 @@ def supervisor_main(name, config_data):
                 if DEBUG: print(f"DEBUG: Executing {cmd} with WINEPREFIX={env.get('WINEPREFIX', '')}")
                 proc = popen_cmd(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
 
+            tracer.emit("launch", pid=proc.pid)
+
             # Always write the pid file once the game process exists, even
             # if its window never appears.
             pid_file.write_text(str(proc.pid))
@@ -308,17 +335,35 @@ def supervisor_main(name, config_data):
                 nonlocal window_prepared, drift_watcher
                 if window_prepared:
                     return
-                placed = _prepare_window(launcher, name, wid, sup_log)
+                placed = _prepare_window(launcher, name, wid, sup_log,
+                                         trace=tracer)
                 window_prepared = True
                 if placed:
                     # Drift correction for the placement just
                     # applied (see PlacementDriftWatcher): the
                     # target is the stored placement just applied.
+                    settings = load_settings()
                     settings_geom = get_window_placement(
-                        load_settings(), name)
+                        settings, name)
                     if settings_geom is not None:
                         drift_watcher = PlacementDriftWatcher(
                             wid, settings_geom)
+                        # Placements are captured one account at a
+                        # time from the live window position: two
+                        # accounts at the same spot were captured
+                        # while the windows were stacked, and every
+                        # later launch then puts both windows on
+                        # the same slot (the 2026-12-04 cascade).
+                        # Say so in the log, naming the other
+                        # account, instead of failing silently.
+                        for other in find_placement_collisions(
+                                settings, name, settings_geom):
+                            sup_log(
+                                f"Warning: stored placement for "
+                                f"{name} collides with {other}'s "
+                                f"stored placement (both near "
+                                f"+{settings_geom['x']}"
+                                f"+{settings_geom['y']}).")
             while True:
                 if proc.poll() is not None:
                     break
@@ -404,6 +449,8 @@ def supervisor_main(name, config_data):
                             # its first step.
                             window_seen = True
                             sup_log(f"Found game window {win_id} for {name}.")
+                            tracer.emit("window_found", wid=win_id,
+                                        geom=window_geometry(win_id))
                             if auto_click_ok:
                                 login_sequence = LoginSequence(
                                     name,
@@ -430,13 +477,13 @@ def supervisor_main(name, config_data):
                                         launcher,
                                         "login_click_spacing_secs",
                                         LOGIN_CLICK_SPACING_SECS),
-                                    log=sup_log)
+                                    log=sup_log, trace=tracer)
                             else:
                                 # Feature off: nothing to wait for —
                                 # prepare the window now, as before,
                                 # and the login phase is resolved.
                                 _prepare_window(launcher, name, win_id,
-                                                sup_log)
+                                                sup_log, trace=tracer)
                                 window_prepared = True
                                 write_status("disabled")
                                 work_done = True

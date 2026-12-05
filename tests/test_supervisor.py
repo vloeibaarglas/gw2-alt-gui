@@ -314,22 +314,28 @@ def _run_supervisor_with_window(monkeypatch, tmp_path, name="alt1",
                                 polls_before_exit=40,
                                 placement_applied=True,
                                 setup_raises=False,
-                                cover_login=False):
+                                cover_login=False,
+                                placements=None):
     """Run supervisor_main with a found window. `world` is when the
     main window appears, as a click count: "launched" (after the
     first 2FA click), "slow" (after the second 2FA click), "never"
     (the window never leaves the login size). `cover_login` covers
-    the LOG IN button on every step. Returns (rc, calls) where
-    calls records the supervisor's run_cmd invocations ("run"), the
-    sequence's run_cmd invocations ("click"), and the spacing stamp
-    writes ("recorded"); the status file is left in tmp_path for
-    assertion."""
+    the LOG IN button on every step. `placements` overrides the
+    stubbed settings.json window_placements (default: this account
+    alone at (0, 0)). Returns (rc, calls) where calls records the
+    supervisor's run_cmd invocations ("run"), the sequence's run_cmd
+    invocations ("click"), and the spacing stamp writes ("recorded");
+    the status file is left in tmp_path for assertion."""
     _FakeWatcher.instances.clear()
     run_calls = []
     lc_calls = []
     popen_calls = []
     recorded = []
     clock = _FakeClock()
+    # The fake pointer starts at (0, 0) and moves on mousemove, so
+    # the sequence's post-click pointer check and conditional
+    # restore see a real pointer, not a fixed (0, 0).
+    pointer = {"xy": (0, 0)}
 
     def _fake_popen(cmd, **kwargs):
         popen_calls.append(cmd)
@@ -359,7 +365,9 @@ def _run_supervisor_with_window(monkeypatch, tmp_path, name="alt1",
 
     def _clicks_so_far():
         return len([c for c in lc_calls
-                    if c[:2] == ["xdotool", "click"]])
+                    if c[:2] == ["xdotool", "click"]
+                    or (c[:2] == ["xdotool", "mousemove"]
+                        and "click" in c)])
 
     def _fake_geometry(wid):
         if main_after is not None and _clicks_so_far() >= main_after:
@@ -371,6 +379,32 @@ def _run_supervisor_with_window(monkeypatch, tmp_path, name="alt1",
         if cover_login and x < 300:
             return (777, "Firefox")
         return None
+
+    def _fake_placement_check_output(cmd, **kwargs):
+        # The supervisor's trace reads the window geometry through
+        # placement.window_geometry (its own check_output_cmd
+        # binding): answer from the same fake geometry.
+        if cmd[:2] == ["xdotool", "getwindowgeometry"]:
+            geom = _fake_geometry(cmd[3])
+            return (f"X={geom['x']}\nY={geom['y']}\n"
+                    f"WIDTH={geom['width']}\nHEIGHT={geom['height']}\n"
+                    "SCREEN=0\n")
+        raise AssertionError(f"unexpected placement xdotool call: {cmd}")
+
+    def _fake_lc_run(cmd, **kw):
+        lc_calls.append(list(cmd))
+        if cmd[:2] == ["xdotool", "mousemove"]:
+            if len(cmd) > 3 and cmd[2] == "--sync":
+                pointer["xy"] = (int(cmd[3]), int(cmd[4]))
+            else:
+                pointer["xy"] = (int(cmd[2]), int(cmd[3]))
+        return types.SimpleNamespace(returncode=0)
+
+    if placements is None:
+        placements = {name: {"x": 0, "y": 0, "width": 1120,
+                             "height": 976}}
+
+    import gw2_alt_gui.placement as placement_mod
 
     monkeypatch.setattr(sup, "GW2Launcher",
                         lambda config: _Launcher(config))
@@ -384,10 +418,10 @@ def _run_supervisor_with_window(monkeypatch, tmp_path, name="alt1",
     monkeypatch.setattr(sup, "apply_stored_placement",
                         lambda n, wid=None: placement_applied)
     monkeypatch.setattr(sup, "load_settings",
-                        lambda: {"window_placements": {
-                            name: {"x": 0, "y": 0, "width": 1120,
-                                   "height": 976}}})
+                        lambda: {"window_placements": placements})
     monkeypatch.setattr(sup, "PlacementDriftWatcher", _FakeWatcher)
+    monkeypatch.setattr(placement_mod, "check_output_cmd",
+                        _fake_placement_check_output)
     # The sequence's own X11 helpers (login_click module): stub the
     # geometry/coverer/mouse, record its xdotool calls, and take the
     # spacing out of the picture (it is tested in test_login_click;
@@ -395,10 +429,9 @@ def _run_supervisor_with_window(monkeypatch, tmp_path, name="alt1",
     # this fake-clock world).
     monkeypatch.setattr(lc, "_window_geometry", _fake_geometry)
     monkeypatch.setattr(lc, "_find_coverer", _fake_coverer)
-    monkeypatch.setattr(lc, "get_mouse_location", lambda: (0, 0))
-    monkeypatch.setattr(lc, "run_cmd",
-                        lambda cmd, **kw: lc_calls.append(list(cmd)) or
-                        types.SimpleNamespace(returncode=0))
+    monkeypatch.setattr(lc, "get_mouse_location",
+                        lambda: pointer["xy"])
+    monkeypatch.setattr(lc, "run_cmd", _fake_lc_run)
     monkeypatch.setattr(lc.shutil, "which",
                         lambda name: f"/usr/bin/{name}"
                         if name == "xdotool" else None)
@@ -418,9 +451,18 @@ def _renames(calls):
 
 
 def _clicks(calls):
-    """Real pointer clicks among the sequence's recorded calls."""
+    """Real pointer clicks among the sequence's recorded calls.
+    One invocation per click: mousemove --sync X Y click 1."""
     return [c for c in calls["click"]
-            if c[:2] == ["xdotool", "click"]]
+            if c[:2] == ["xdotool", "click"]
+            or (c[:2] == ["xdotool", "mousemove"] and "click" in c)]
+
+
+def _lowers(calls):
+    """windowlower invocations (failed-login parking) among the
+    sequence's recorded calls."""
+    return [c for c in calls["click"]
+            if c[:2] == ["xdotool", "windowlower"]]
 
 
 def _raises(calls):
@@ -474,17 +516,25 @@ def test_supervisor_status_slow_transition_launches(tmp_path, monkeypatch):
 
 
 def test_supervisor_status_failed(tmp_path, monkeypatch):
-    # The window never leaves the login size: the sequence runs out
-    # after the second 2FA click + the final wait, and logs a
-    # failure — three clicks per attempt, two attempts.
+    # The window never leaves the login size: the sequence runs a
+    # first cycle (LOG IN, 2FA, 2FA), then ONE retry LOG IN click
+    # and a second cycle (2FA, 2FA), and only then fails — six
+    # clicks per attempt, two attempts. The failed login window is
+    # parked (windowlower) once per attempt.
     rc, calls = _run_supervisor_with_window(
         monkeypatch, tmp_path, world="never")
     assert rc == 1
     assert _status(tmp_path) == "failed"
-    assert _status_reason(tmp_path) == "no main window after login sequence"
+    assert _status_reason(tmp_path) == (
+        "no main window after login sequence (retried LOG IN once)")
     assert len(_renames(calls)) == 2
-    assert len(_clicks(calls)) == 6
+    assert len(_clicks(calls)) == 12
+    assert len(_lowers(calls)) == 2
     assert _activates(calls) == []
+    assert "Auto-click parking failed login window for alt1 " \
+        "(windowlower)." in (tmp_path / "alt1.log").read_text()
+    assert "Auto-click retrying LOG IN for alt1: clicked at (222, 634)" \
+        in (tmp_path / "alt1.log").read_text()
 
 
 def test_supervisor_status_disabled_when_feature_off(
@@ -565,3 +615,108 @@ def test_supervisor_no_drift_watcher_without_placement(
     assert rc == 1
     assert _FakeWatcher.instances == []
     assert _status(tmp_path) == "launched"
+
+
+# --- trace file + duplicate-placement warning ---
+
+import json
+
+
+def _read_trace(tmp_path, name="alt1"):
+    path = tmp_path / f"{name}.trace.jsonl"
+    return [json.loads(line)
+            for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_supervisor_trace_file_records_launch_events(
+        tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(monkeypatch, tmp_path)
+    assert rc == 1
+    assert _status(tmp_path) == "launched"
+    events = _read_trace(tmp_path)
+    kinds = [event["event"] for event in events]
+    # The launch is delimited by its pid; the window sighting, the
+    # rename, and the placement all appear before the clicks.
+    assert kinds[0] == "launch"
+    assert events[0]["pid"] == 123456
+    assert kinds.index("window_found") < kinds.index("renamed")
+    assert kinds.index("renamed") < kinds.index("placement_applied")
+    assert kinds.index("placement_applied") < kinds.index("click_attempt")
+    # The placement event records the TARGET from settings.json
+    # (the shared-slot data bug is visible here) and the geometry
+    # read right after the apply.
+    placement = [e for e in events
+                 if e["event"] == "placement_applied"][0]
+    assert placement["target"] == {"x": 0, "y": 0, "width": 1120,
+                                   "height": 976}
+    assert placement["actual_after"] == dict(LOGIN_GEOM_DICT)
+    # The clicks, the main window, and the resolution, in order.
+    attempts = [e for e in events if e["event"] == "click_attempt"]
+    assert [e["kind"] for e in attempts] == ["LOG IN", "REMIND ME LATER"]
+    assert all(e["outcome"] == "clicked" for e in attempts)
+    assert kinds.index("main_window") < kinds.index("status")
+    # Two "status" events for the first attempt: the sequence's
+    # resolution, then the supervisor's status-file write — and the
+    # write IS the gate release, so it follows immediately.
+    status_events = [e for e in events if e["event"] == "status"]
+    assert status_events[0]["outcome"] == "launched"
+    gate_idx = kinds.index("gate_released")
+    assert kinds[gate_idx - 1] == "status"
+    assert events[gate_idx]["outcome"] == "launched"
+    # Every event carries a millisecond wall-clock timestamp.
+    for event in events:
+        assert "." in event["ts"]
+        assert isinstance(event["mono"], float)
+
+
+def test_supervisor_trace_records_failed_retry(tmp_path, monkeypatch):
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, world="never")
+    assert rc == 1
+    assert _status(tmp_path) == "failed"
+    events = _read_trace(tmp_path)
+    attempts = [e for e in events if e["event"] == "click_attempt"]
+    # Two attempts; per attempt: LOG IN, 2FA, 2FA, retry LOG IN,
+    # 2FA, 2FA — six click_attempts, twelve total.
+    assert len(attempts) == 12
+    login_attempts = [e for e in attempts if e["kind"] == "LOG IN"]
+    assert len(login_attempts) == 4
+    assert all(e["outcome"] == "clicked" for e in login_attempts)
+    status = [e for e in events if e["event"] == "status"][0]
+    assert status["outcome"] == "failed"
+    assert status["reason"] == (
+        "no main window after login sequence (retried LOG IN once)")
+    # One parking per attempt.
+    assert len(_lowers(calls)) == 2
+
+
+def test_supervisor_duplicate_placement_warning(tmp_path, monkeypatch):
+    # Another account's stored placement is within 8 px of this
+    # one's: the log names it (the shared-slot data bug, surfaced
+    # where the launch is prepared — not silently).
+    placements = {
+        "alt1": {"x": 2566, "y": 1028, "width": 1120, "height": 976},
+        "alt3": {"x": 2566, "y": 1028, "width": 1120, "height": 976},
+        "alt2": {"x": 100, "y": 50, "width": 1120, "height": 976},
+    }
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, placements=placements)
+    assert rc == 1
+    assert _status(tmp_path) == "launched"
+    log = (tmp_path / "alt1.log").read_text()
+    assert ("Warning: stored placement for alt1 collides with alt3's "
+            "stored placement (both near +2566+1028)." in log)
+    # alt2, at a different spot, is not named.
+    assert "alt2" not in log
+
+
+def test_supervisor_no_duplicate_warning_without_collision(
+        tmp_path, monkeypatch):
+    placements = {
+        "alt1": {"x": 2566, "y": 1028, "width": 1120, "height": 976},
+        "alt3": {"x": 100, "y": 50, "width": 1120, "height": 976},
+    }
+    rc, calls = _run_supervisor_with_window(
+        monkeypatch, tmp_path, placements=placements)
+    assert rc == 1
+    assert "collides with" not in (tmp_path / "alt1.log").read_text()

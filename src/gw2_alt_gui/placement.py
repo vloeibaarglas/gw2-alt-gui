@@ -76,6 +76,41 @@ def window_geometry(wid):
     return parse_window_geometry(out)
 
 
+def find_placement_collisions(settings, name, geom, tol=8):
+    """Other accounts whose stored placement is within `tol` px of
+    `geom` on x and y (width/height are not compared — the login
+    window is fixed-size, so a shared x/y is a shared slot).
+
+    Placements are captured one account at a time from the live
+    window position, so two accounts at the same spot means they
+    were captured while the windows were stacked — and every later
+    launch then puts both windows on the same slot, where a failed
+    account's login window covers the next accounts' 2FA buttons
+    (the 2026-12-04 cascade: alt5 covered by alt3, croc/donkey/hare
+    by chicken, all at +2566+1028). Returns the colliding account
+    names, in settings order. Never raises on a malformed
+    settings dict."""
+    try:
+        placements = settings.get("window_placements", {})
+    except AttributeError:
+        return []
+    if not isinstance(placements, dict):
+        return []
+    if geom is None:
+        return []
+    colliding = []
+    for other, stored in placements.items():
+        if other == name or not isinstance(stored, dict):
+            continue
+        try:
+            ox, oy = int(stored["x"]), int(stored["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(ox - geom["x"]) <= tol and abs(oy - geom["y"]) <= tol:
+            colliding.append(other)
+    return colliding
+
+
 def capture_window_geometry(name):
     """Current geometry of the account's running game window, or None."""
     wid = find_account_window(name)
