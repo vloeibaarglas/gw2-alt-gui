@@ -500,6 +500,12 @@ class GW2Launcher:
             self._run_exclusive_locked(name, args)
 
     def _run_exclusive_locked(self, name, args):
+        # An -image run never logs in: whatever the updater does to
+        # the staged Local.dat / GFX (rewrite without credentials, or
+        # delete) must never be saved back over the account files —
+        # saving it would wipe the stored login. A Configure run is
+        # the opposite: the fresh login/settings ARE the save.
+        preserve_account_files = "-image" in args
         env = self.game_env(self.wine_prefix)
 
         user = current_username()
@@ -560,7 +566,8 @@ class GW2Launcher:
         finally:
             # Restore the real files no matter how the run ended.
             self._restore_exclusive_files(local_dat, dat_bak, account_dat,
-                                          gfx_xml, gfx_bak, account_gfx)
+                                          gfx_xml, gfx_bak, account_gfx,
+                                          preserve=preserve_account_files)
 
         # Sync to runtime if exists
         acc_runtime_dat = self.runtime_dir / f"{name}/drive_c/users/{user}/AppData/Roaming/Guild Wars 2/Local.dat"
@@ -572,17 +579,44 @@ class GW2Launcher:
              if account_gfx.exists(): shutil.copy(account_gfx, acc_runtime_gfx)
 
     def _restore_exclusive_files(self, local_dat, dat_bak, account_dat,
-                                 gfx_xml, gfx_bak, account_gfx):
-        """Save the account files, then move the real files back (never copy)."""
-        self._save_exclusive_file(local_dat, dat_bak, account_dat, "Local.dat")
-        self._save_exclusive_file(gfx_xml, gfx_bak, account_gfx, "GFX settings")
+                                 gfx_xml, gfx_bak, account_gfx,
+                                 preserve=False):
+        """Save the account files, then move the real files back (never copy).
+
+        With preserve=True (an -image update run) the staged files are
+        discarded and the account files are left untouched: the updater
+        never logs in, so nothing it did to Local.dat / GFX is worth
+        saving — and saving it would overwrite the stored login."""
+        self._save_exclusive_file(local_dat, dat_bak, account_dat, "Local.dat",
+                                  preserve=preserve)
+        self._save_exclusive_file(gfx_xml, gfx_bak, account_gfx, "GFX settings",
+                                  preserve=preserve)
 
     @staticmethod
-    def _save_exclusive_file(current, backup, account_file, label):
+    def _save_exclusive_file(current, backup, account_file, label,
+                             preserve=False):
         """Move `current` (the fresh login/settings) into the account
         file, then move the backup back. If the save move fails, the
         fresh file is left in place and the backup is NOT restored
-        over it — restoring would destroy the fresh login."""
+        over it — restoring would destroy the fresh login.
+
+        With preserve=True the account file is never touched:
+        `current` is discarded (whatever the run did to it is not a
+        login) and the backup is moved back, so the base prefix ends
+        up exactly as it was before the run."""
+        if preserve:
+            try:
+                if current.exists():
+                    current.unlink()
+            except Exception as e:
+                print(f"WARNING: could not discard the staged {label} "
+                      "after an update run "
+                      f"({e}); leaving it in place and NOT restoring "
+                      "the backup over it.")
+                return
+            if backup.exists():
+                shutil.move(backup, current)
+            return
         saved = not current.exists()
         try:
             if current.exists():

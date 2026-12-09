@@ -15,6 +15,26 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## Update (-image) runs preserve the saved login
+
+"Update game files" wiped the account's saved login: the `-image`
+updater never logs in, so on exit it leaves a credential-less
+`Local.dat` in place of the staged account file, and the exclusive
+run's restore moved that scrubbed file over the account's good
+`<name>.dat` — then the post-run sync copied the scrubbed file
+into the overlay prefix too. An `-image` run now preserves the
+account files: `_run_exclusive_locked` treats any run with
+`-image` in its args as an update, and `_restore_exclusive_files`
+discards the staged `Local.dat` / GFX file and moves the base
+prefix's `.bak` back, leaving the account's `.dat` / `.xml`
+untouched (the base-prefix backup/restore and the stranded-`.bak`
+handling are unchanged). Configure is unchanged: a run without
+`-image` still saves the fresh login/settings back. Regression
+tests simulate the updater rewriting and deleting the staged files
+(including across the nonzero-exit retry) and confirm the account
+files and the base prefix come out intact, the overlay sync
+carries the preserved login, and a Configure run still saves.
+
 ## 749a72e — Mouse-deferral auto-click: trace log, LOG IN retry, failed-window parking (2026-12-04)
 
 The 2026-12-04 live run (13 accounts, 3 launched) showed two

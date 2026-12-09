@@ -231,6 +231,15 @@ account's `Local.dat` / graphics file onto the base prefix, runs the
 game there, and restores the real files on exit — even on a crash.
 A stranded `.bak` is never overwritten: it is moved to a timestamped
 backup first. Refused while the account is running in an overlay.
+The two run kinds differ at restore time: a Configure run saves the
+fresh login/settings back over the account files (that is the
+point), but an update run (`-image` in the args) never logs in, so
+it preserves them — the staged files are discarded and the base
+prefix's `.bak` is moved back, leaving the account's `.dat` /
+`.xml` untouched. (Before this, the restore moved whatever the
+updater left in the staged `Local.dat` — a credential-less rewrite
+— over the account file, wiping the saved login, and the post-run
+sync then copied the wiped file into the overlay prefix too.)
 
 **Window handling** (`windows.py`, `placement.py`). Everything is
 `xdotool`: `activate_window` (double-click brings the game window
