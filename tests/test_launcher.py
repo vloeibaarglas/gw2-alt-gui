@@ -3,6 +3,7 @@ to the queue, so this value is the only place the delay is set."""
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -293,6 +294,119 @@ def test_restore_exclusive_files_save_failure_leaves_fresh_and_backup(
     assert p["gfx_xml"].read_text() == "fresh-gfx"
     assert p["gfx_bak"].read_text() == "old-gfx"
     assert not p["account_gfx"].exists()
+
+
+# --- S6b: -image runs preserve the account login -----------------------
+
+def _exclusive_run_setup(tmp_path, monkeypatch):
+    """Launcher on a tmp base prefix with a configured account, plus
+    the paths the fake game mutates. The base prefix holds its own
+    Local.dat / GFX (backed up to .bak during the run); the account
+    files hold the saved login/settings."""
+    prefix = tmp_path / "prefix"
+    appdata = (prefix / "drive_c/users/testuser/AppData/Roaming"
+               / "Guild Wars 2")
+    (prefix / "drive_c/Program Files/Guild Wars 2").mkdir(parents=True)
+    (prefix / "drive_c/Program Files/Guild Wars 2/Gw2-64.exe").write_text("")
+    appdata.mkdir(parents=True)
+    launcher = _launcher(tmp_path, GW2_BASE_WINEPREFIX=str(prefix))
+    monkeypatch.setattr(launcher_mod, "current_username",
+                        lambda: "testuser")
+    paths = {
+        "local_dat": appdata / "Local.dat",
+        "dat_bak": appdata / "Local.dat.bak",
+        "gfx_xml": appdata / launcher.gfx_file,
+        "gfx_bak": appdata / (launcher.gfx_file + ".bak"),
+        "account_dat": launcher.data_dir / "acct.dat",
+        "account_gfx": launcher.data_dir / "acct.xml",
+    }
+    paths["local_dat"].write_text("base-dat")
+    paths["gfx_xml"].write_text("base-gfx")
+    paths["account_dat"].write_text("saved-login")
+    paths["account_gfx"].write_text("saved-gfx")
+    return launcher, paths
+
+
+def _fake_game(paths, behaviour, exit_codes=(0,)):
+    """run_cmd stand-in that mutates the staged files the way the
+    real game would, then reports the given exit codes in order
+    (extra calls report 0). Behaviours: "rewrite" (the -image updater
+    leaves a credential-less Local.dat/GFX), "delete" (it removes
+    them), "login" (a Configure login writes fresh credentials)."""
+    calls = {"n": 0}
+
+    def fake(cmd, **kwargs):
+        n = calls["n"]
+        calls["n"] += 1
+        if behaviour == "rewrite":
+            paths["local_dat"].write_text("scrubbed-dat")
+            paths["gfx_xml"].write_text("scrubbed-gfx")
+        elif behaviour == "delete":
+            paths["local_dat"].unlink(missing_ok=True)
+            paths["gfx_xml"].unlink(missing_ok=True)
+        elif behaviour == "login":
+            paths["local_dat"].write_text("fresh-login")
+            paths["gfx_xml"].write_text("fresh-gfx")
+        code = exit_codes[n] if n < len(exit_codes) else 0
+        return SimpleNamespace(returncode=code)
+
+    return fake
+
+
+def _assert_account_preserved_and_base_restored(p):
+    assert p["account_dat"].read_text() == "saved-login"
+    assert p["account_gfx"].read_text() == "saved-gfx"
+    assert p["local_dat"].read_text() == "base-dat"
+    assert p["gfx_xml"].read_text() == "base-gfx"
+    assert not p["dat_bak"].exists()
+    assert not p["gfx_bak"].exists()
+
+
+def test_update_image_rewrite_preserves_account_login(tmp_path, monkeypatch):
+    # Regression: the -image updater rewrites the staged Local.dat
+    # without credentials; the old restore moved that scrubbed file
+    # over the account's good .dat, wiping the saved login.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
+    launcher.run_exclusive("acct", ["-image"])
+    _assert_account_preserved_and_base_restored(p)
+
+
+def test_update_image_delete_preserves_account_login(tmp_path, monkeypatch):
+    # Same, but the updater deletes the staged files — and the first
+    # run exits nonzero, so the retry runs too.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd",
+                        _fake_game(p, "delete", exit_codes=(1, 0)))
+    launcher.run_exclusive("acct", ["-image"])
+    _assert_account_preserved_and_base_restored(p)
+
+
+def test_configure_run_still_saves_fresh_login(tmp_path, monkeypatch):
+    # The Configure path is unchanged: a fresh login written by the
+    # game is still saved back over the account files.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "login"))
+    launcher.run_exclusive("acct", [])
+    assert p["account_dat"].read_text() == "fresh-login"
+    assert p["account_gfx"].read_text() == "fresh-gfx"
+    assert p["local_dat"].read_text() == "base-dat"
+    assert p["gfx_xml"].read_text() == "base-gfx"
+    assert not p["dat_bak"].exists()
+    assert not p["gfx_bak"].exists()
+
+
+def test_update_image_syncs_preserved_login_to_overlay(tmp_path, monkeypatch):
+    # The post-run "Sync to runtime" copy must carry the preserved
+    # account files into the overlay, not the scrubbed staged ones.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    overlay_appdata = (launcher.runtime_dir / "acct/drive_c/users/testuser"
+                       / "AppData/Roaming/Guild Wars 2")
+    overlay_appdata.mkdir(parents=True)
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
+    launcher.run_exclusive("acct", ["-image"])
+    assert (overlay_appdata / "Local.dat").read_text() == "saved-login"
+    assert (overlay_appdata / launcher.gfx_file).read_text() == "saved-gfx"
 
 
 # --- N3: get_game_exe ---------------------------------------------------
