@@ -15,7 +15,7 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
-## Update (-image) runs preserve the saved login
+## cd4dc15 — Update (-image) runs preserve the saved login (2026-12-09)
 
 "Update game files" wiped the account's saved login: the `-image`
 updater never logs in, so on exit it leaves a credential-less
