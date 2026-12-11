@@ -103,7 +103,7 @@ def test_supervisor_returns_supervisor_exit_code(monkeypatch):
         main_mod, "load_config",
         lambda: {"GW2_ALT_RUNTIME_DIR": "/tmp"},
     )
-    monkeypatch.setattr(main_mod, "supervisor_main", lambda name, config: 3)
+    monkeypatch.setattr(main_mod, "supervisor_main", lambda name, config, normal_launch=False: 3)
     assert main_mod.main(["--supervisor", "alt"]) == 3
 
 
@@ -123,11 +123,37 @@ def test_supervisor_bypasses_lock(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         main_mod, "supervisor_main",
-        lambda name, config: calls.append(name) or 0,
+        lambda name, config, normal_launch=False: calls.append(name) or 0,
     )
     monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
     assert main_mod.main(["--supervisor", "alt"]) == 0
     assert calls == ["alt"]
     assert not (tmp_path / "launcher.lock").exists()
     assert si._ACTIVE_LOCK is None
+
+
+def test_supervisor_normal_launch_flag_reaches_supervisor_main(
+        tmp_path, monkeypatch):
+    # --normal-launch after the name reaches supervisor_main as
+    # normal_launch=True; without it, False. The flag is a
+    # supervisor-mode flag, not a GUI option.
+    seen = []
+    monkeypatch.setattr(
+        main_mod, "load_config",
+        lambda: {"GW2_ALT_RUNTIME_DIR": str(tmp_path)},
+    )
+    monkeypatch.setattr(
+        main_mod, "supervisor_main",
+        lambda name, config, normal_launch=False: (
+            seen.append(normal_launch) or 0),
+    )
+    monkeypatch.setattr(si, "_ACTIVE_LOCK", None)
+    assert main_mod.main(["--supervisor", "alt", "--normal-launch"]) == 0
+    assert main_mod.main(["--supervisor", "alt"]) == 0
+    assert seen == [True, False]
+
+
+def test_supervisor_help_mentions_normal_launch(capsys):
+    assert main_mod.main(["--help"]) == 0
+    assert "--normal-launch" in capsys.readouterr().out
 

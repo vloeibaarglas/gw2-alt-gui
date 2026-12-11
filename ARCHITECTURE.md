@@ -154,6 +154,13 @@ queue is empty AND no supervisors are running. The cost is
 throughput: 21 accounts take longer wall-clock to all reach login,
 but each one lands instead of fighting the others for foreground.
 
+A normal launch (no `-shareArchive`) goes through the same queue
+with a flag (`--normal-launch` on the supervisor command): it is
+single-account (more than one name raises) and at most one normal
+launch may be queued or running — a further request is refused and
+logged. The readiness gate still applies, so a normal launch's
+login phase gates the next start like any other.
+
 **Supervisor** (`supervisor.py`, one process per account):
 
 1. `check_reqs()` (fuse-overlayfs, xdotool, wine command, prefix
@@ -174,7 +181,12 @@ but each one lands instead of fighting the others for foreground.
 3. Wine is launched as `[<wine_cmd>, <runtime>/<name>/drive_c/
    Program Files/Guild Wars 2/<game_exe>, "-shareArchive"] + flags`,
    optionally wrapped in the `systemd-run` memory-limit command.
-   Output goes to `<name>.log` (truncated on the first attempt,
+   A normal launch omits `"-shareArchive"` (see `--normal-launch`):
+   the client runs writable, so it can patch its own files — the
+   launch to use after an update, when a shared launch fails with
+   "Download failed!". The launch mode is recorded in the trace
+   (`launch{normal}`) and, on the first attempt, in the per-account
+   log. Output goes to `<name>.log` (truncated on the first attempt,
    appended on the retry); the pid file is written once the process
    exists. The game's environment (`game_env()`) is the ambient
    environment plus the configured Wine options, with `WINEPREFIX`
@@ -240,6 +252,23 @@ prefix's `.bak` is moved back, leaving the account's `.dat` /
 updater left in the staged `Local.dat` — a credential-less rewrite
 — over the account file, wiping the saved login, and the post-run
 sync then copied the wiped file into the overlay prefix too.)
+Update runs write to `<name>.update.log`, not `<name>.log`: the
+supervisor truncates `<name>.log` on every launch, so the update
+record used to be destroyed by the next launch. A failed `-image`
+run now raises (after the restore) instead of returning normally,
+so the batch summary names the failures instead of a blanket "Batch
+update completed." — a Configure run whose game exits nonzero twice
+keeps the old return-normally behaviour. After a successful batch,
+the shadowed game files are dropped from every account's overlay
+upper dir (`Gw2.dat`, `Gw2-64.exe`, `bin/`, `bin64/` — never
+`Local.dat` / GFX): an in-overlay patch copies the game files up
+into `upper-<name>`, where they shadow the base prefix forever, so
+a base `-image` update would otherwise be invisible to that
+account. The drop edits the upper dir while unmounted only
+(deleting through the mountpoint would whiteout the lower file)
+and skips mounted/running accounts, which keep their shadows until
+their next update; it runs only when at least one `-image` run
+succeeded, since with no success the base files may be partial.
 
 **Window handling** (`windows.py`, `placement.py`). Everything is
 `xdotool`: `activate_window` (double-click brings the game window

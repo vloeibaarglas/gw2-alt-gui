@@ -15,6 +15,57 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
+## Normal launch (no -shareArchive), shadowed-file drop, surfaced update failures
+
+Launching from the launcher failed with the client's "Download
+failed! Please check your internet connection." after the LOG IN
+click, while the same game launched via Lutris worked and `curl`
+to ArenaNet worked from the same machine — so the fault was in the
+launcher's launch path, not the host, the network, or the game
+files. The prime suspect is `-shareArchive`, hardcoded in the
+supervisor's launch command: the game's own read-only mode, in
+which the client cannot write `Gw2.dat` or save settings, and which
+Gw2Launcher's author documents as crashing when a patch is pending
+and producing "Download failed!" when `Local.dat` needs patching
+but cannot be written. The Dec 9 preserve fix keeps the account's
+old `Local.dat`, which is version-stale, so a shared launch after
+an update trips exactly that. The launcher had no code path that
+launched the game without `-shareArchive` except Configure/update.
+
+- The supervisor takes `--normal-launch` (`gw2-alt-gui --supervisor
+  X --normal-launch`): the game command omits `-shareArchive`, so
+  the client runs writable and can patch its own files. The mode is
+  recorded in the trace (`launch{normal}`) and in the per-account
+  log. The GUI gains "Launch normally (no -shareArchive)" (one
+  account; the queue refuses a second normal launch while one is
+  queued or running). Default multi-box launches keep
+  `-shareArchive` exactly as before.
+- After a successful update batch, the shadowed game files are
+  dropped from every account's overlay upper dir (`Gw2.dat`,
+  `Gw2-64.exe`, `bin/`, `bin64/` — never `Local.dat` / GFX): an
+  in-overlay patch copies the game files up into `upper-<name>`,
+  where they shadow the base prefix forever, so a base `-image`
+  update was otherwise invisible to that account. The drop edits
+  the upper dir while unmounted only and skips mounted/running
+  accounts; it runs only when at least one `-image` run succeeded.
+- A failed `-image` run now raises instead of returning normally,
+  and the batch summary names the failures instead of a blanket
+  "Batch update completed." (Configure keeps the old behaviour.)
+- Update runs write to `<name>.update.log`, which no launch
+  truncates — the supervisor truncates `<name>.log` on every
+  launch, so the update record used to be destroyed by the next
+  launch. `delete_account` removes the update log too.
+
+Regression tests: the supervisor's game command with and without
+`-shareArchive` (plus the trace mode and the `--normal-launch`
+parsing); the queue passing/refusing the flag; the shadowed-file
+drop removing game files while preserving the overlay's
+`Local.dat`/GFX and skipping a mounted account; the batch summary
+and drop gating on success/failure; a double-nonzero `-image` run
+raising while a Configure run does not; the separate update log
+file. The key tests were verified real by stashing the `src/`
+change and watching them fail.
+
 ## cd4dc15 — Update (-image) runs preserve the saved login (2026-12-09)
 
 "Update game files" wiped the account's saved login: the `-image`

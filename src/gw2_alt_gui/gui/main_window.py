@@ -444,6 +444,12 @@ class GW2Window(QMainWindow):
             "Log in by hand in the game window, then close the game.",
             slot=lambda: self.do_action("config"))
         col.addWidget(self.btn_configure)
+        self.btn_normal = _button(
+            "Launch normally (no -shareArchive)",
+            "Run one account WITHOUT -shareArchive, so the client can patch its own files. "
+            "Use after an update, when a shared launch fails with 'Download failed!'.",
+            slot=lambda: self.do_action("normal"))
+        col.addWidget(self.btn_normal)
 
         col.addSpacing(10)
         col.addWidget(_section_label("Windows"))
@@ -568,7 +574,7 @@ class GW2Window(QMainWindow):
         n = len(names)
         self.btn_run.setText(
             f"Launch {n} account{'s' if n != 1 else ''}" if n else "Launch selected")
-        for btn in (self.btn_run, self.btn_configure, self.btn_grid, self.btn_close,
+        for btn in (self.btn_run, self.btn_configure, self.btn_normal, self.btn_grid, self.btn_close,
                     self.btn_kill, self.btn_update, self.btn_clean):
             btn.setEnabled(n > 0)
 
@@ -835,6 +841,23 @@ class GW2Window(QMainWindow):
                 log_event(f"Configure started for {name}")
                 mark_configuring(name)
                 threading.Thread(target=self.run_blocking, args=(name, self.launcher.flags)).start()
+
+        elif action == "normal":
+            # Single-account, like Configure: a writable launch must
+            # never share the archive with another writable client.
+            # The queue refuses a second normal launch while one is
+            # queued or running (logged to the event log).
+            if len(names) > 1:
+                QMessageBox.warning(self, "Warning", "Select only one account to launch normally.")
+                return
+            name = names[0]
+            if QMessageBox.question(self, "Confirm", f"Run {name} without -shareArchive (writable, so it can patch its own files)?") == QMessageBox.Yes:
+                log_event(f"Normal launch started for {name}")
+                enqueue_launches([name], self.launcher.launch_delay,
+                                 self.launcher.max_clients,
+                                 self.launcher.runtime_dir,
+                                 self.launcher.login_gate_timeout_secs,
+                                 normal=True)
 
         elif action == "update":
             if QMessageBox.question(self, "Confirm", f"Run updater (-image) for {len(names)} accounts?") != QMessageBox.Yes:

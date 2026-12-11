@@ -409,6 +409,113 @@ def test_update_image_syncs_preserved_login_to_overlay(tmp_path, monkeypatch):
     assert (overlay_appdata / launcher.gfx_file).read_text() == "saved-gfx"
 
 
+# --- S6c: update drops shadowed game files ----------------------------
+
+def _upper_game_dir(launcher, name):
+    """A simulated overlay upper dir for `name`: shadowed game files
+    in the game dir, per-account Local.dat / GFX in the AppData
+    subtree (which the drop must never touch)."""
+    game_dir = (launcher.runtime_dir / f"upper-{name}"
+                / "drive_c/Program Files/Guild Wars 2")
+    game_dir.mkdir(parents=True)
+    (game_dir / "Gw2.dat").write_text("stale-dat")
+    (game_dir / "Gw2-64.exe").write_text("stale-exe")
+    (game_dir / "bin").mkdir()
+    (game_dir / "bin" / "old.dll").write_text("stale-bin")
+    (game_dir / "bin64").mkdir()
+    (game_dir / "bin64" / "old64.dll").write_text("stale-bin64")
+    appdata = (launcher.runtime_dir / f"upper-{name}"
+               / "drive_c/users/testuser/AppData/Roaming/Guild Wars 2")
+    appdata.mkdir(parents=True)
+    (appdata / "Local.dat").write_text("account-login")
+    (appdata / launcher.gfx_file).write_text("account-gfx")
+    return game_dir, appdata
+
+
+def test_drop_shadowed_game_files_removes_game_files_keeps_account_state(
+        tmp_path):
+    # An in-overlay patch copies the game files up into the upper
+    # dir, where they shadow the base prefix forever — a later base
+    # -image update is then invisible to that account. The drop
+    # removes the game files and leaves the account state alone.
+    launcher = _launcher(tmp_path)
+    game_dir, appdata = _upper_game_dir(launcher, "acct")
+    removed = launcher.drop_shadowed_game_files("acct")
+    assert sorted(removed) == ["Gw2-64.exe", "Gw2.dat", "bin", "bin64"]
+    assert not (game_dir / "Gw2.dat").exists()
+    assert not (game_dir / "Gw2-64.exe").exists()
+    assert not (game_dir / "bin").exists()
+    assert not (game_dir / "bin64").exists()
+    assert (appdata / "Local.dat").read_text() == "account-login"
+    assert (appdata / launcher.gfx_file).read_text() == "account-gfx"
+
+
+def test_drop_shadowed_game_files_no_upper_is_noop(tmp_path):
+    launcher = _launcher(tmp_path)
+    assert launcher.drop_shadowed_game_files("acct") == []
+
+
+def test_drop_shadowed_game_files_skips_mounted_account(
+        tmp_path, monkeypatch):
+    # Mounted (or running): the upper dir is live — removing files
+    # from under the running game is refused, and the drop reports
+    # the skip instead of a removal list.
+    launcher = _launcher(tmp_path)
+    game_dir, _appdata = _upper_game_dir(launcher, "acct")
+    monkeypatch.setattr(launcher_mod, "is_mounted", lambda *a, **k: True)
+    assert launcher.drop_shadowed_game_files("acct") is None
+    assert (game_dir / "Gw2.dat").exists()
+    assert (game_dir / "Gw2-64.exe").exists()
+    assert (game_dir / "bin" / "old.dll").exists()
+
+
+# --- S6d: a failed -image run surfaces instead of passing silently ---
+
+def test_update_image_double_failure_raises(tmp_path, monkeypatch):
+    # Both -image runs exit nonzero: the run raises (after the
+    # restore — the account files are still preserved), instead of
+    # returning normally while the GUI prints "Batch update
+    # completed."
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd",
+                        _fake_game(p, "rewrite", exit_codes=(1, 1)))
+    with pytest.raises(Exception, match="failed with exit code 1"):
+        launcher.run_exclusive("acct", ["-image"])
+    _assert_account_preserved_and_base_restored(p)
+
+
+def test_configure_double_failure_does_not_raise(tmp_path, monkeypatch):
+    # The raise is -image-only: a Configure run whose game exits
+    # nonzero twice keeps the old return-normally behaviour (the
+    # exit is the user closing the game, not an update failure).
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd",
+                        _fake_game(p, "login", exit_codes=(1, 1)))
+    launcher.run_exclusive("acct", [])
+    assert p["account_dat"].read_text() == "fresh-login"
+
+
+# --- S6e: update runs write their own log file ------------------------
+
+def test_update_writes_own_log_file(tmp_path, monkeypatch):
+    # The supervisor truncates <name>.log on every launch, so an
+    # updater's record written there would be destroyed by the next
+    # launch — -image runs write <name>.update.log instead.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
+    launcher.run_exclusive("acct", ["-image"])
+    assert (launcher.runtime_dir / "acct.update.log").exists()
+    assert not (launcher.runtime_dir / "acct.log").exists()
+
+
+def test_configure_writes_normal_log_file(tmp_path, monkeypatch):
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "login"))
+    launcher.run_exclusive("acct", [])
+    assert (launcher.runtime_dir / "acct.log").exists()
+    assert not (launcher.runtime_dir / "acct.update.log").exists()
+
+
 # --- N3: get_game_exe ---------------------------------------------------
 
 def test_get_game_exe_prefers_exact_gw2_exe(tmp_path):
@@ -469,10 +576,12 @@ def test_delete_account_removes_placement_and_logs(tmp_path, monkeypatch):
                          {"x": 1, "y": 2, "width": 3, "height": 4})
     save_settings(settings)
     (launcher.runtime_dir / "del.log").write_text("")
+    (launcher.runtime_dir / "del.update.log").write_text("")
     (launcher.runtime_dir / "del.err").write_text("")
     launcher.delete_account("del")
     assert get_window_placement(load_settings(), "del") is None
     assert not (launcher.runtime_dir / "del.log").exists()
+    assert not (launcher.runtime_dir / "del.update.log").exists()
     assert not (launcher.runtime_dir / "del.err").exists()
 
 

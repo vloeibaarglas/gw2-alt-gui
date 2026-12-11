@@ -5,6 +5,8 @@ Two modes, dispatched before Qt is imported so the supervisor process
 toolkit:
 
 * ``--supervisor <name>`` — run one game instance (see supervisor.py).
+  ``--normal-launch`` after the name runs it WITHOUT -shareArchive,
+  so the client can patch its own files.
 * anything else — start the Qt GUI.
 
 ``--help`` / ``-h`` prints usage and exits 0 without touching a display.
@@ -15,11 +17,17 @@ from .config import CONFIG_FILE, ensure_config_exists, load_config
 from .proc import popen_cmd
 from .supervisor import supervisor_main
 
-USAGE = """Usage: gw2-alt-gui [--supervisor <account>] [--help]
+USAGE = """Usage: gw2-alt-gui [--supervisor <account>] [--normal-launch] [--help]
 
   gw2-alt-gui                  Start the launcher GUI.
   gw2-alt-gui --supervisor X   Run one game instance for account X
                                (spawned by the GUI's launch queue).
+  gw2-alt-gui --supervisor X --normal-launch
+                               Run one game instance for account X
+                               WITHOUT -shareArchive, so the client
+                               can patch its own files (use after an
+                               update, when a shared launch fails
+                               with "Download failed!").
   gw2-alt-gui --help           Show this help.
 
 Config lives in ~/.config/gw2alts/config.sh; account data in
@@ -42,11 +50,14 @@ def main(argv=None):
             print(USAGE, end="", file=sys.stderr)
             return 2
         name = args[1]
+        # --normal-launch may follow the name (and only there: it is
+        # a supervisor-mode flag, not a GUI option).
+        normal_launch = "--normal-launch" in args[2:]
         config = load_config()
         if not config:
             print(f"Error: could not load {CONFIG_FILE}.", file=sys.stderr)
             return 1
-        return supervisor_main(name, config)
+        return supervisor_main(name, config, normal_launch=normal_launch)
 
     # GUI mode from here on.
     from PySide6.QtWidgets import QApplication, QMessageBox

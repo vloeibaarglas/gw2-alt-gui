@@ -142,6 +142,11 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   already queued or running are skipped; **Stop Queue** clears pending
   launches and leaves running games alone. Queued accounts show "Queued"
   in the list.
+* **Normal launch:** Select ONE account and click **Launch normally
+  (no -shareArchive)**. The client runs writable, so it can patch its
+  own files — use after an update, when a shared launch fails with
+  "Download failed!". Only one normal launch runs at a time; a second
+  request is refused while one is queued or running.
 * **Grid Layout:** Select running accounts and click **Grid Layout** to tile
   their windows in a grid on the configured screen (`GW2_GRID_SCREEN` /
   `GW2_GRID_AR`).
@@ -170,7 +175,10 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   a second copy prints "Another copy of gw2-alt-gui is already running.
   Use the running launcher window." and exits instead of opening another window.
 * **Maintenance:** Update game files runs the updater (`-image`) per
-  account; Close window asks the game windows to close; Force quit kills
+  account — the updater's output goes to `<name>.update.log` (it
+  survives the next launch), and a failed update is named in the
+  final summary instead of a blanket "Batch update completed.";
+  Close window asks the game windows to close; Force quit kills
   the clients; Unmount overlays kills the overlay wineserver and unmounts.
 
 ## No stored credentials

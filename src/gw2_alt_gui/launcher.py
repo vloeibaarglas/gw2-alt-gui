@@ -253,7 +253,7 @@ class GW2Launcher:
         settings = load_settings()
         if clear_window_placement(settings, name):
             save_settings(settings)
-        for suffix in (".log", ".err"):
+        for suffix in (".log", ".update.log", ".err"):
             f = self.runtime_dir / f"{name}{suffix}"
             if f.exists():
                 f.unlink()
@@ -427,6 +427,62 @@ class GW2Launcher:
         # account does not stay "Running" after cleanup.
         self._remove_pid_file(name)
 
+    def drop_shadowed_game_files(self, name):
+        """Remove shadowed game files from one account's overlay upper
+        dir, so the next launch sees the base prefix's updated files.
+
+        An in-overlay patch copies the game files up into
+        upper-<name>, where they shadow the base prefix forever — a
+        later base -image update is then invisible to that account.
+        Only game files are removed (Gw2.dat, Gw2-64.exe, and the
+        bin/ and bin64/ dirs — all derived from the base install, and
+        the base prefix's -image run is their source of truth). The
+        overlay's Local.dat and GFX xml are per-account state and are
+        never touched; they live in a different subtree of the upper
+        dir (drive_c/users/.../AppData) anyway. The upper dir is
+        edited while UNMOUNTED only: deleting through the mountpoint
+        would whiteout the lower file instead of revealing it. A
+        mounted/running account is skipped (returns None); returns
+        the list of removed relative paths otherwise (empty when
+        nothing was shadowed)."""
+        validate_account_name(name)
+        if (pid_file_is_live(self.runtime_dir / f"{name}.pid")
+                or is_mounted(self.runtime_dir / name)):
+            print(f"Skipped shadowed-file drop for {name}: account is "
+                  "running or mounted.")
+            return None
+        game_dir = (self.runtime_dir / f"upper-{name}"
+                    / "drive_c/Program Files/Guild Wars 2")
+        if not game_dir.is_dir():
+            return []
+        removed = []
+        for fname in ("Gw2.dat", "Gw2-64.exe"):
+            target = game_dir / fname
+            try:
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                    removed.append(fname)
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                print(f"Warning: could not drop shadowed {fname} for "
+                      f"{name} ({e}); leaving it in place.")
+        for sub in ("bin", "bin64"):
+            target = game_dir / sub
+            try:
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                    removed.append(sub)
+                elif target.is_dir():
+                    shutil.rmtree(target)
+                    removed.append(sub)
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                print(f"Warning: could not drop shadowed {sub}/ for "
+                      f"{name} ({e}); leaving it in place.")
+        return removed
+
     def close_account(self, name):
         validate_account_name(name)
         pid_file = self.runtime_dir / f"{name}.pid"
@@ -549,25 +605,46 @@ class GW2Launcher:
         elif gfx_bak.exists():
             shutil.copy(gfx_bak, gfx_xml)
 
-        log_file = self.runtime_dir / f"{name}.log"
+        # The supervisor truncates <name>.log on every launch, so an
+        # updater's record written there would be destroyed by the
+        # next launch — -image runs get their own file, which no
+        # launch touches. A Configure run keeps <name>.log.
+        log_file = self.runtime_dir / (
+            f"{name}.update.log" if "-image" in args else f"{name}.log")
 
         print(f"Running exclusive command for {name}...")
         cmd = [self.wine_cmd, str(self.wine_prefix / f"drive_c/Program Files/Guild Wars 2/{self.game_exe}")] + args
         if DEBUG: print(f"DEBUG: Executing {cmd} with WINEPREFIX={env.get('WINEPREFIX', '')}")
 
+        last_rc = 0
         try:
             with open(log_file, "w") as log:
                 result = run_cmd(cmd, env=env, stdout=log, stderr=log)
-            if result.returncode != 0:
+            last_rc = result.returncode
+            if last_rc != 0:
                 # Retry once on a nonzero exit (upstream behaviour).
-                print(f"Exclusive run for {name} exited with code {result.returncode}; retrying once...")
+                print(f"Exclusive run for {name} exited with code {last_rc}; retrying once...")
                 with open(log_file, "a") as log:
                     result = run_cmd(cmd, env=env, stdout=log, stderr=log)
+                last_rc = result.returncode
         finally:
             # Restore the real files no matter how the run ended.
             self._restore_exclusive_files(local_dat, dat_bak, account_dat,
                                           gfx_xml, gfx_bak, account_gfx,
                                           preserve=preserve_account_files)
+
+        # A failed update used to return normally, so the batch
+        # printed "Batch update completed." for a failed update and
+        # the GUI could not tell. Raise instead (after the restore
+        # above, so the files are already back) — but only for
+        # -image: a Configure run's nonzero exit is the user closing
+        # the game, not an update failure, and keeps the old
+        # return-normally behaviour.
+        if "-image" in args and last_rc != 0:
+            raise Exception(
+                f"Updater (-image) for {name} failed with exit code "
+                f"{last_rc} on both attempts; the game files may be "
+                "incomplete.")
 
         # Sync to runtime if exists
         acc_runtime_dat = self.runtime_dir / f"{name}/drive_c/users/{user}/AppData/Roaming/Guild Wars 2/Local.dat"
