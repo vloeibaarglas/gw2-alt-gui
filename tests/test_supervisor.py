@@ -184,7 +184,8 @@ def _supervisor_config(tmp_path):
     }
 
 
-def _run_supervisor(monkeypatch, tmp_path, name="alt1", on_poll=None):
+def _run_supervisor(monkeypatch, tmp_path, name="alt1", on_poll=None,
+                    normal_launch=False):
     """Run supervisor_main against the fakes; return (rc, popen_calls)."""
     popen_calls = []
 
@@ -200,8 +201,50 @@ def _run_supervisor(monkeypatch, tmp_path, name="alt1", on_poll=None):
         sup, "check_output_cmd",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             subprocess.CalledProcessError(1, ["xdotool"])))
-    rc = supervisor_main(name, _supervisor_config(tmp_path))
+    rc = supervisor_main(name, _supervisor_config(tmp_path),
+                         normal_launch=normal_launch)
     return rc, popen_calls
+
+
+def _trace_launch_modes(tmp_path, name="alt1"):
+    """The `normal` field of every launch event in the trace file."""
+    import json
+    trace = tmp_path / f"{name}.trace.jsonl"
+    modes = []
+    for line in trace.read_text().splitlines():
+        record = json.loads(line)
+        if record["event"] == "launch":
+            modes.append(record["normal"])
+    return modes
+
+
+def test_supervisor_default_cmd_includes_share_archive(
+        tmp_path, monkeypatch):
+    # The default launch is shared/read-only: -shareArchive is in
+    # the game command on both attempts, and the trace says so.
+    rc, popen_calls = _run_supervisor(monkeypatch, tmp_path)
+    assert rc == 1
+    assert len(popen_calls) == 2
+    for cmd in popen_calls:
+        assert cmd[0] == "wine"
+        assert cmd[1].endswith("Gw2-64.exe")
+        assert cmd[2] == "-shareArchive"
+    assert _trace_launch_modes(tmp_path) == [False, False]
+
+
+def test_supervisor_normal_launch_cmd_omits_share_archive(
+        tmp_path, monkeypatch):
+    # A normal launch is writable: the game command has no
+    # -shareArchive anywhere (neither as a flag nor smuggled into
+    # the flags tail), on both attempts, and the trace says so.
+    rc, popen_calls = _run_supervisor(
+        monkeypatch, tmp_path, normal_launch=True)
+    assert rc == 1
+    assert len(popen_calls) == 2
+    for cmd in popen_calls:
+        assert "-shareArchive" not in cmd
+        assert cmd[1].endswith("Gw2-64.exe")
+    assert _trace_launch_modes(tmp_path) == [True, True]
 
 
 def test_supervisor_retries_once_then_writes_err(tmp_path, monkeypatch):

@@ -16,7 +16,9 @@ milliseconds in local time, and `mono`, the monotonic clock, so a
 trace line can be correlated with the human log and with the other
 events in the same launch):
 
-* launch{pid} — the game process started.
+* launch{pid, normal} — the game process started. `normal` is
+  True when the launch omits -shareArchive (a writable, single
+  account launch that can patch its own files).
 * window_found{wid, geom} — the hunt first sighted the window, and
   where it was (KWin's cascade position, before placement).
 * renamed{wid} — the window was renamed to "Guild Wars 2 - <name>".

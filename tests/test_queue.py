@@ -8,6 +8,8 @@ dead pid file), and whether the account dir is a mountpoint.
 import os
 import types
 
+import pytest
+
 import gw2_alt_gui.queue as queue_mod
 from gw2_alt_gui.queue import (
     account_status,
@@ -74,7 +76,11 @@ def test_account_status_mounted_idle(tmp_path, monkeypatch):
 import threading
 import time
 
-from gw2_alt_gui.queue import _launch_queue_worker, enqueue_launches
+from gw2_alt_gui.queue import (
+    _launch_queue_worker,
+    enqueue_launches,
+    update_batch_worker,
+)
 
 
 class _GateProc:
@@ -90,6 +96,8 @@ class _GateProc:
 def _reset_queue_state():
     queue_mod._LAUNCH_QUEUE.clear()
     queue_mod._LAUNCH_RUNNING.clear()
+    queue_mod._NORMAL_QUEUED.clear()
+    queue_mod._NORMAL_RUNNING.clear()
     queue_mod._LAUNCH_WORKER_ALIVE = False
 
 
@@ -264,4 +272,161 @@ def test_enqueue_launches_passes_runtime_dir(tmp_path, monkeypatch):
         queue_mod._LAUNCH_QUEUE.clear()
         assert _wait_until(
             lambda: not queue_mod._LAUNCH_WORKER_ALIVE, timeout=5)
+        _reset_queue_state()
+
+
+# --- update_batch_worker: failure summary + shadowed-file drop ---
+
+class _FakeUpdateLauncher:
+    """Stand-in for GW2Launcher for update_batch_worker: run_exclusive
+    records and optionally raises; the drop records and returns a
+    canned result per account."""
+
+    def __init__(self, accounts, fail=(), drop_results=None):
+        self.accounts = list(accounts)
+        self.fail = set(fail)
+        self.drop_results = drop_results or {}
+        self.updated = []
+        self.dropped = []
+
+    def run_exclusive(self, name, args):
+        assert args == ["-image"]
+        self.updated.append(name)
+        if name in self.fail:
+            raise RuntimeError(f"updater failed for {name}")
+
+    def list_accounts(self):
+        return list(self.accounts)
+
+    def drop_shadowed_game_files(self, name):
+        self.dropped.append(name)
+        return self.drop_results.get(name, ["Gw2.dat"])
+
+
+def test_update_batch_worker_reports_failures_and_drops_shadows(monkeypatch):
+    events = []
+    monkeypatch.setattr(queue_mod, "log_event", events.append)
+    launcher = _FakeUpdateLauncher(["a", "b"], fail={"b"})
+    failed = update_batch_worker(launcher, ["a", "b"])
+    assert failed == ["b"]
+    assert launcher.updated == ["a", "b"]
+    assert any("Update failed for b" in e for e in events)
+    assert any("Batch update completed with failures: b" in e for e in events)
+    assert not any(e == "Batch update completed." for e in events)
+    # At least one update succeeded, so shadows are dropped for every
+    # account — including the failed one (its files are the base's).
+    assert launcher.dropped == ["a", "b"]
+
+
+def test_update_batch_worker_all_failures_no_drop(monkeypatch):
+    events = []
+    monkeypatch.setattr(queue_mod, "log_event", events.append)
+    launcher = _FakeUpdateLauncher(["a", "b"], fail={"a", "b"})
+    failed = update_batch_worker(launcher, ["a", "b"])
+    assert failed == ["a", "b"]
+    assert any("Batch update completed with failures: a, b" in e
+               for e in events)
+    # No success: the base may be partial, so the shadowed copies
+    # stay — they are the safer consistent files.
+    assert launcher.dropped == []
+
+
+def test_update_batch_worker_all_success_plain_summary(monkeypatch):
+    events = []
+    monkeypatch.setattr(queue_mod, "log_event", events.append)
+    launcher = _FakeUpdateLauncher(["a", "b"])
+    assert update_batch_worker(launcher, ["a", "b"]) == []
+    assert any(e == "Batch update completed." for e in events)
+    assert launcher.dropped == ["a", "b"]
+
+
+def test_update_batch_worker_logs_skipped_drop(monkeypatch):
+    events = []
+    monkeypatch.setattr(queue_mod, "log_event", events.append)
+    launcher = _FakeUpdateLauncher(
+        ["a", "b"], drop_results={"b": None})
+    assert update_batch_worker(launcher, ["a", "b"]) == []
+    assert any("Shadowed-file drop skipped for b" in e for e in events)
+    assert any("Dropped shadowed game files for a" in e for e in events)
+
+
+# --- normal launches: single at a time, flag reaches the supervisor ---
+
+def _enqueue_with_fake_popen(monkeypatch):
+    """Fake popen_cmd capturing supervisor commands; returns procs
+    (each records its cmd and stays alive until told to exit)."""
+    procs = []
+
+    def _fake_popen(cmd, **kwargs):
+        proc = _GateProc()
+        proc.cmd = cmd
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(queue_mod, "popen_cmd", _fake_popen)
+    return procs
+
+
+def _drain_worker(procs):
+    """Stop fake supervisors and wait for the enqueue-started worker
+    to drain (it exits when the queue is empty and nothing runs)."""
+    for proc in procs:
+        proc.alive = False
+    queue_mod._LAUNCH_QUEUE.clear()
+    assert _wait_until(
+        lambda: not queue_mod._LAUNCH_WORKER_ALIVE, timeout=5)
+    _reset_queue_state()
+
+
+def test_enqueue_normal_launch_passes_flag(tmp_path, monkeypatch):
+    _reset_queue_state()
+    procs = _enqueue_with_fake_popen(monkeypatch)
+    enqueue_launches(["alt1"], 0.05, 4, tmp_path, 30, normal=True)
+    try:
+        assert _wait_until(lambda: len(procs) == 1)
+        assert procs[0].cmd[-3:] == ["--supervisor", "alt1",
+                                     "--normal-launch"]
+    finally:
+        _drain_worker(procs)
+
+
+def test_enqueue_regular_launch_has_no_normal_flag(tmp_path, monkeypatch):
+    _reset_queue_state()
+    procs = _enqueue_with_fake_popen(monkeypatch)
+    enqueue_launches(["alt1"], 0.05, 4, tmp_path, 30)
+    try:
+        assert _wait_until(lambda: len(procs) == 1)
+        assert "--normal-launch" not in procs[0].cmd
+    finally:
+        _drain_worker(procs)
+
+
+def test_enqueue_normal_launch_rejects_multiple_names(tmp_path, monkeypatch):
+    _reset_queue_state()
+    with pytest.raises(ValueError, match="exactly one account"):
+        enqueue_launches(["a", "b"], 0.05, 4, tmp_path, 30, normal=True)
+
+
+def test_enqueue_normal_launch_refused_while_one_runs(
+        tmp_path, monkeypatch):
+    _reset_queue_state()
+    procs = _enqueue_with_fake_popen(monkeypatch)
+    events = []
+    monkeypatch.setattr(queue_mod, "log_event", events.append)
+    enqueue_launches(["alt1"], 0.05, 4, tmp_path, 30, normal=True)
+    try:
+        assert _wait_until(lambda: len(procs) == 1)
+        # A second normal launch — a different account — is refused
+        # while the first is running.
+        enqueue_launches(["alt2"], 0.05, 4, tmp_path, 30, normal=True)
+        time.sleep(0.6)
+        assert len(procs) == 1
+        assert any("already queued/running" in e for e in events)
+        # Once the first normal launch exits, a new one is allowed.
+        _drain_worker(procs)
+        enqueue_launches(["alt2"], 0.05, 4, tmp_path, 30, normal=True)
+        assert _wait_until(lambda: len(procs) == 2, timeout=5)
+        assert procs[1].cmd[-1] == "--normal-launch"
+    finally:
+        _drain_worker(procs)
         _reset_queue_state()

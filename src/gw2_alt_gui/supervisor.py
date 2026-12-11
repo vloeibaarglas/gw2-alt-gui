@@ -168,7 +168,7 @@ def _prepare_window(launcher, name, win_id, sup_log, trace=None):
 
 
 
-def supervisor_main(name, config_data):
+def supervisor_main(name, config_data, normal_launch=False):
     """
     This function runs in a separate process detached from the GUI.
     It handles the lifecycle of a single game instance:
@@ -176,6 +176,14 @@ def supervisor_main(name, config_data):
     2. Run Wine
     3. Monitor PID / Rename Window
     4. Cleanup on exit (guaranteed: signal handlers + try/finally + atexit)
+
+    With normal_launch=True the game runs WITHOUT -shareArchive:
+    the client is writable, so it can patch its own files (Local.dat
+    included) — the step a -shareArchive launch can never do. That is
+    the launch to use after an update, when a shared launch fails
+    with "Download failed!". Normal launches are single-account by
+    construction: the queue refuses to start a second one while one
+    is queued or running.
     """
     validate_account_name(name)
     launcher = GW2Launcher(config_data)
@@ -263,9 +271,16 @@ def supervisor_main(name, config_data):
 
         env = launcher.game_env(launcher.runtime_dir / name)
 
-        cmd = [launcher.wine_cmd,
-               str(launcher.runtime_dir / name / f"drive_c/Program Files/Guild Wars 2/{launcher.game_exe}"),
-               "-shareArchive"] + launcher.flags
+        # -shareArchive is the game's own read-only mode (the client
+        # cannot write Gw2.dat or save settings while shared); a
+        # normal launch omits it so the client can patch its own
+        # files. Everything else — exe path, flags, memory-limit
+        # wrapper — is identical either way.
+        game_cmd = [launcher.wine_cmd,
+                    str(launcher.runtime_dir / name / f"drive_c/Program Files/Guild Wars 2/{launcher.game_exe}")]
+        if not normal_launch:
+            game_cmd.append("-shareArchive")
+        cmd = game_cmd + launcher.flags
         if launcher.memory_limit_cmd:
             cmd = launcher.memory_limit_cmd + ["--"] + cmd
 
@@ -303,7 +318,14 @@ def supervisor_main(name, config_data):
                 if DEBUG: print(f"DEBUG: Executing {cmd} with WINEPREFIX={env.get('WINEPREFIX', '')}")
                 proc = popen_cmd(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
 
-            tracer.emit("launch", pid=proc.pid)
+            tracer.emit("launch", pid=proc.pid, normal=normal_launch)
+            if attempt == 0 and normal_launch:
+                # Logged after the first popen: the log file was just
+                # truncated for this attempt, so a line written
+                # earlier would not survive. This is the record the
+                # GUI event log shows for the launch mode.
+                sup_log(f"Normal launch for {name} (no -shareArchive — "
+                        "writable, the client can patch its own files).")
 
             # Always write the pid file once the game process exists, even
             # if its window never appears.
