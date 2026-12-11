@@ -15,7 +15,7 @@ whose content was already inside the geometric-click commit), the
 collapsed into the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
 
-## Normal launch (no -shareArchive), shadowed-file drop, surfaced update failures
+## afdb5e4 — Normal launch (no -shareArchive), shadowed-file drop, surfaced update failures (2026-12-10)
 
 Launching from the launcher failed with the client's "Download
 failed! Please check your internet connection." after the LOG IN
