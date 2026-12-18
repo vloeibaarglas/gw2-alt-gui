@@ -78,7 +78,8 @@ running launcher without a restart.
 | `GW2_THEME` | `"system"` | Colour scheme: "system" follows the desktop, "light" / "dark" force it. |
 | `GW2_AUTO_CLICK_LOGIN` | `"0"` | Set to `"1"` to run the auto-click sequence: click LOG IN, click the two-factor button, wait for the main window. Off by default. |
 | `GW2_HUNT_POLL_SECS` | `"2"` | Seconds between game-window searches while hunting for a window. |
-| `GW2_LOGIN_GATE_TIMEOUT_SECS` | `"90"` | Longest the queue waits for one account's login phase before starting the next launch. |
+| `GW2_LOGIN_GATE_TIMEOUT_SECS` | `"90"` | Longest the queue waits for one read-only account's login phase before starting the next launch. |
+| `GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS` | `"600"` | Longest the queue waits for one writable refresh (normal) launch's login phase before starting the next launch. Longer because a refresh may patch `Local.dat` first. |
 | `GW2_LOGIN_CLICK_SPACING_SECS` | `"3"` | Minimum gap between LOG IN clicks across accounts. |
 | `GW2_2FA_DISMISS_DELAY_SECS` | `"3"` | Seconds to wait after the LOG IN click before the first two-factor click. Range 0-5 s. The login transition can take up to 5 s, so a slow transition may make the first click land early; the second click is the safety net. |
 | `GW2_2FA_AUTOPLAY_WAIT_SECS` | `"5"` | Seconds to wait after the first two-factor click for the main game window before clicking the two-factor button again. |
@@ -122,14 +123,27 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
    This runs the game once on the base prefix in exclusive mode: log in,
    check "Remember Password" and "Auto-play", set graphics to "Windowed",
    and close the game. Your login is saved back into the account's
-   `.dat` / `.xml` files. While one Configure runs, no other exclusive
-   operation can start (lockfile `using_base_install.lock`).
+   `.dat` / `.xml` files. Configure runs writable on the base
+   install, so it is refused — naming the accounts — while any
+   account is running or mounted, and while an interrupted-update
+   marker is present. Close/unmount everything first.
 
 ## Multiboxing
 
-* **Run:** Select multiple accounts and click **Launch selected**
-  (labelled **Launch N accounts** when several are selected). Launches
-  are queued and strictly sequential: at most `GW2_MAX_CLIENTS` game
+* **Launch:** Select accounts and click **Launch** (the sidebar has
+  only Launch and Configure). You never pick a launch mode: each
+  account is started the right way from its saved state, and the
+  line under the button says what will happen ("1 will refresh login
+  first; 1 not set up"). A current account launches **read-only**
+  (`-shareArchive`: no disk growth, any number of accounts). An
+  account whose login is behind the game (after a patch) launches
+  **writable under the copy-up tripwire** so the client can refresh
+  its own `Local.dat`; that client stays up as your session and
+  snapshots the refreshed login on a clean exit, so there is no
+  separate refresh pass. Refresh launches start first. An
+  unconfigured account is explained, never launched (use
+  **Configure**). Launches are queued and strictly sequential: at
+  most `GW2_MAX_CLIENTS` game
   clients run at once, with `GW2_LAUNCH_DELAY` seconds between starts
   (set it in `config.sh` or via Settings → Settings…) — and the next
   launch does not START until the previous account's login phase has
@@ -137,16 +151,57 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
   exited), so queued clients never fight for foreground. Each
   supervisor records the outcome in `<runtime>/<name>.login-status`
   (`launched` / `failed` / `disabled` / `exited` /
-  `window-never-found` / `error`); if a login never resolves, the
-  queue proceeds after ~90 s rather than waiting forever. Accounts
-  already queued or running are skipped; **Stop Queue** clears pending
-  launches and leaves running games alone. Queued accounts show "Queued"
-  in the list.
-* **Normal launch:** Select ONE account and click **Launch normally
-  (no -shareArchive)**. The client runs writable, so it can patch its
-  own files — use after an update, when a shared launch fails with
-  "Download failed!". Only one normal launch runs at a time; a second
-  request is refused while one is queued or running.
+  `window-never-found` / `error` / `base-behind`); if a read-only
+  login never resolves, the queue proceeds after
+  `GW2_LOGIN_GATE_TIMEOUT_SECS` (default 90 s) rather than waiting
+  forever. Accounts already queued or running are skipped; **Stop
+  Queue** (shown only while launches are pending) clears pending
+  launches and leaves running games alone. Queued accounts show
+  "Queued" in the list.
+* **Launch plans in the log:** the launcher tracks a base-install
+  epoch (a fingerprint of `Gw2.dat` + the exe, checked at startup
+  and before queueing, so updates done outside the launcher — e.g.
+  Lutris — are noticed) and a per-account stamp for when its saved
+  login was last refreshed. The Event log shows each account's plan
+  at startup and when queued: **ready** (read-only),
+  **needs-refresh** (writable refresh recommended), **not-set-up**,
+  **holds-own-game-copy**, or **blocked**, with the reason. After
+  upgrading, existing accounts start as needs-refresh until one
+  writable refresh per account snapshots it current. The plan now
+  drives the Launch button (see above), and a failure
+  message classifies what happened (archive behind → run Update;
+  ambiguous login failure → choose Update or Refresh login) and
+  never retries a login by itself.
+* **When the game is patched:** just click **Launch**. Only
+  per-account login files are patched per account; the ~94 GB
+  `Gw2.dat` archive is never copied into an account's overlay. A
+  copy-up tripwire watches every refresh launch: if a client starts
+  patching the archive inside its overlay (the base install is
+  behind), it is stopped within about half a second, disk use stays
+  bounded, every queued launch is cancelled, and Launch asks **once**
+  to update the shared install (it lists the accounts that will be
+  closed). After the single `-image` update succeeds the same
+  selection launches automatically. If the same halt
+  comes straight back after a successful update, Launch does **not**
+  offer the update again (it would loop): it shows the recorded reason
+  and how to continue — **Maintenance → Clear base-behind halt**
+  (safe; every writable launch is still tripwire-bounded) or
+  **Configure**, which refreshes an account's login directly on the
+  base. The recorded reason says which limit fired: `Gw2.dat grew`
+  (archive copy-up), `game files other than Gw2.dat grew` (128 MiB
+  budget), or `overlay work dir grew` (512 MiB staging budget). All
+  three budgets measure **divergent** bytes (apparent size minus
+  shared/reflinked extents): on btrfs the client opening `Gw2.dat`
+  read-write reflink-copies the whole archive into every writable
+  launch's overlay at zero exclusive disk cost, and that alone must
+  not trip — only a client actually writing patch data (diverging
+  extents past the budget) is stopped. A refresh launch gates the queue
+  for `GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS` (default 600 s), since it
+  may patch `Local.dat` before login resolves.
+* **Refresh login:** *Accounts → Refresh login (writable launch)*
+  forces a writable launch of the selected accounts, for a login that
+  failed with "Download failed!" although Launch thought it was
+  current.
 * **Grid Layout:** Select running accounts and click **Grid Layout** to tile
   their windows in a grid on the configured screen (`GW2_GRID_SCREEN` /
   `GW2_GRID_AR`).
@@ -174,12 +229,23 @@ mounts, per-account `<name>.log` / `<name>.err` files, pid files, and
 * **Single instance:** Only one launcher window runs at a time. Starting
   a second copy prints "Another copy of gw2-alt-gui is already running.
   Use the running launcher window." and exits instead of opening another window.
-* **Maintenance:** Update game files runs the updater (`-image`) per
-  account — the updater's output goes to `<name>.update.log` (it
-  survives the next launch), and a failed update is named in the
-  final summary instead of a blanket "Batch update completed.";
-  Close window asks the game windows to close; Force quit kills
-  the clients; Unmount overlays kills the overlay wineserver and unmounts.
+* **Maintenance menu:** **Maintenance → Update game files…** (also
+  offered automatically by Launch when needed) is stop-the-world and
+  account-independent (selection does not matter): the confirm
+  lists running accounts, which are closed gracefully; queued
+  launches are cancelled; overlays are unmounted and deleted;
+  then the updater (`-image`) runs **once** on the base install.
+  Launches are blocked until it finishes. Output goes to
+  `~/.cache/gw2alts/update.log`. If the update fails or is
+  interrupted, launches and Configure stay blocked with "Update
+  didn't finish" until you run Update again and it succeeds —
+  the base may be incomplete, so do not delete or edit
+  `base-state.json` by hand to bypass it. No account file is staged on the base during
+  an update, and the base install's main login is backed up and
+  restored around it. Close window asks the game windows to
+  close; Force quit kills the clients; **Maintenance → Unmount
+  overlays** kills the overlay wineserver and unmounts the
+  selected accounts (crash recovery).
 
 ## No stored credentials
 
@@ -307,11 +373,17 @@ config is missing — that is the expected behaviour, not a failure.
 ## Troubleshooting
 
 * **"Mounted (Idle)" that won't clear / stale mount:** select the account
-  and use **Unmount overlays**. If that fails, the mount is still busy —
+  and use **Maintenance → Unmount overlays**. If that fails, the mount is still busy —
   kill the hanging game processes, then retry. As a last resort:
   `fusermount -uz ~/.cache/gw2alts/<name>` (lazy unmount), then clean up.
   Never delete an `upper-<name>` / `work-<name>` dir under a live mount;
   the launcher refuses to do so and raises instead.
+* **"Launch refused … has no saved login":** the account was never
+  configured (or its saved login changed outside the launcher and
+  no longer matches its snapshot hash). Run **Configure** for that
+  account to set up its login, then launch. The refusal is
+  deliberate: launching anyway would show the base install's main
+  login instead of this account's.
 * **A launch failed:** check `~/.cache/gw2alts/<name>.err` (setup errors)
   and `~/.cache/gw2alts/<name>.log` (game output). A supervisor that is
   killed (crash, shutdown, OOM) still unmounts via its cleanup path; a
@@ -320,12 +392,42 @@ config is missing — that is the expected behaviour, not a failure.
 * **"Runtime dir and Wine prefix are on different devices":** the overlay
   and the prefix must live on the same filesystem, or every launch copies
   the whole install. Move `GW2_ALT_RUNTIME_DIR` onto the prefix's device.
-* **"An exclusive operation is already running (PID …). Refusing to run a second one.":** a Configure/Update is already
-  running (the lock names its pid). If that pid is dead the lock is stale
-  and the next attempt reclaims it.
-* **Configure left your main login alone:** exclusive runs never overwrite
-  a stranded `Local.dat.bak` — it is moved to a timestamped backup first,
-  and the real files are restored even if the game crashes.
+* **"Base install is behind" / launch stopped:** a refresh launch
+  started patching `Gw2.dat` inside its overlay — the base install
+  needs the patch first. The copy-up tripwire stopped that client to
+  bound disk use and cancelled the queued launches. Launch offers the
+  update once; confirm it and the batch resumes by itself (or run
+  **Maintenance → Update game files…**).
+* **"Update didn't finish":** a previous game-file update failed
+  or was interrupted, so the base install may be incomplete.
+  Configure is blocked, and Launch offers to re-run the update, until
+  an update succeeds.
+* **"Base state is corrupt":** `base-state.json` in the runtime dir
+  could not be read, so launches and Configure are blocked
+  fail-closed. Launch offers the update; let it succeed; a
+  successful update replaces the corrupt state (keeping a
+  `base-state.json.corrupt-*` copy) and accounts then plan as
+  needs-refresh until refreshed.
+* **Login failed / archive behind / ambiguous:** read the
+  classification in the Event log. "Archive behind" means run
+  **Update game files**. "Ambiguous login failure" (stamp current)
+  can be a pending patch, 2FA, network, or throttle — choose
+  Update or **Accounts → Refresh login**; the
+  launcher does not retry the login by itself. "Needs-refresh" in
+  the launch plan means one writable launch + clean exit stamps
+  the account current.
+* **Configure/Update refused while accounts run:** both run
+  writable on the base install under an exclusive flock
+  (`using_base_install.lock`); supervisors hold it shared, so
+  maintenance cannot start under live clients, and a launch
+  cannot start during maintenance. The kernel releases the lock
+  when a holder dies — there is no stale lock to delete.
+* **Configure left your main login alone:** maintenance never
+  overwrites a stranded `Local.dat.bak` — it is moved to a
+  timestamped backup first, and the real files are restored even
+  if the game crashes. Update stages no account file at all and
+  restores the base main login around the updater's
+  credential-less rewrite.
 * **Grid Layout does nothing:** check `xrandr` sees the monitor and the
   game window is visible to `xdotool` (see Wayland above).
 

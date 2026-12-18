@@ -25,6 +25,12 @@ def test_prefixes_cover_the_supervisor_lines():
         "Warning: xdotool never saw",
         "Warning: stored placement",
         "2FA dismiss",
+        "Launch refused",
+        "Snapshot",
+        "Upper telemetry",
+        "Base behind",
+        "Launch plan",
+        "Login classification",
     }
 
 
@@ -41,6 +47,8 @@ def test_prefix_filter_keeps_only_supervisor_lines(tmp_path):
         "2FA dismiss clicked for alt: clicked at (1060, 590)\n"
         "Warning: xdotool never saw a Guild Wars 2 window for alt\n"
         "Skipped non-game window 777: not a game process\n"
+        "Launch plan for alt: needs-refresh — stamp unknown\n"
+        "Login classification for alt: ambiguous login failure\n"
     )
     lines, offset = tail_supervisor_log(log, 0)
     assert lines == [
@@ -52,6 +60,8 @@ def test_prefix_filter_keeps_only_supervisor_lines(tmp_path):
         "2FA dismiss clicked for alt: clicked at (1060, 590)",
         "Warning: xdotool never saw a Guild Wars 2 window for alt",
         "Skipped non-game window 777: not a game process",
+        "Launch plan for alt: needs-refresh — stamp unknown",
+        "Login classification for alt: ambiguous login failure",
     ]
     assert offset == log.stat().st_size
 

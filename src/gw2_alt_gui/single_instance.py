@@ -6,12 +6,11 @@ The GUI launcher takes a non-blocking exclusive ``fcntl.flock`` on
 second copy sees the lock is held and exits instead of opening another
 window.
 
-This is deliberately NOT a PID file (see safety.ExclusiveLock, which
-is the O_EXCL + PID scheme used for exclusive base-prefix operations):
-flock is released by the kernel the moment the holder dies or crashes,
-so there is no stale lock to reclaim and no PID-reuse race. The PID
-written into the lock file is diagnostics only — never used to judge
-staleness.
+Like the base-install lock (safety.BaseLock), this is flock, not a
+PID file: the kernel releases it the moment the holder dies or
+crashes, so there is no stale lock to reclaim and no PID-reuse race.
+The PID written into the lock file is diagnostics only — never used
+to judge staleness.
 
 The lock fd is opened O_CLOEXEC: the launcher spawns long-lived
 supervisor child processes, and an inherited fd would keep the lock

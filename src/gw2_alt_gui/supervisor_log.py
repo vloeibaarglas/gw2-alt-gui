@@ -24,6 +24,22 @@ ever reaches the GUI log:
 * "Warning: stored placement ..." — a stored placement that
   collides with another account's (supervisor.py).
 * "2FA dismiss ..." — the post-login prompt dismiss.
+* "Launch refused ..." — the identity guard refused the launch
+  (no verified saved login; supervisor.py).
+* "Snapshot saved/failed ..." — the teardown identity snapshot
+  outcome (supervisor.py).
+* "Upper telemetry ..." — the upper game-dir size at teardown
+  (copy-up evidence; supervisor.py).
+* "Base behind ..." — the copy-up tripwire stopped a writable
+  launch and classified the base install as behind; the line is
+  the one Update prompt (supervisor.py).
+* "Launch plan ..." — the pure launch-plan state/why for this
+  launch (ready / needs-refresh / holds own game copy / blocked),
+  logged for the record (the single Launch button chose this
+  mode from the same plan).
+* "Login classification ..." — archive-behind / ambiguous login
+  failure / refresh-failed classification with the [Update] /
+  [Refresh login] options; nothing auto-escalates.
 
 The tailer is offset-based: each call returns the new supervisor
 lines since `offset` plus the new offset, so the caller mirrors each
@@ -49,6 +65,12 @@ SUPERVISOR_LOG_PREFIXES = (
     "Warning: xdotool never saw",
     "Warning: stored placement",
     "2FA dismiss",
+    "Launch refused",
+    "Snapshot",
+    "Upper telemetry",
+    "Base behind",
+    "Launch plan",
+    "Login classification",
 )
 
 

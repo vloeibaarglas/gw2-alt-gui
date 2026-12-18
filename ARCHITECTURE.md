@@ -24,8 +24,14 @@ src/gw2_alt_gui/
   constants.py     Paths (XDG dirs, config.sh, settings.json), theme schemes
   events.py        In-memory event log (Log window)
   proc.py          Subprocess wrappers with DEBUG logging
-  safety.py        Account-name validation, exclusive lockfile, verified
-                   unmounts, timestamped .bak backups, memory limits
+  safety.py        Account-name validation, shared/exclusive base flock,
+                   verified unmounts, timestamped .bak backups,
+                   memory limits; marker/halt wrappers over base state
+  base_state.py    base-state.json (epoch, fingerprint, safety flags),
+                   legacy flag folding, pure launch plan, pure
+                   failure classification (Qt-free)
+  tripwire.py      Copy-up tripwire for writable launches: overlay
+                   game-file growth polling, budgets, disk floor
   config.py        config.sh defaults (single source of truth), Settings
                    option table, loading via bash, shell quoting, Lutris import
   launcher.py      GW2Launcher: overlays, exclusive runs, account lifecycle
@@ -33,7 +39,7 @@ src/gw2_alt_gui/
                    window, click LOG IN, write the login status,
                    guaranteed cleanup
   queue.py         Queued multi-launch worker (readiness-gated),
-                   Configure markers, status
+                   Configure markers, stop-the-world update worker, status
   login_status.py  Login-phase status file (<name>.login-status):
                    the readiness gate's signal
   placement.py     Per-account window placement (capture/apply) +
@@ -80,8 +86,8 @@ toolkit:
 |---|---|
 | `~/.config/gw2alts/config.sh` | All settings (see below). |
 | `~/.config/gw2alts/settings.json` | GUI state only: per-account window placements. |
-| `~/.local/share/gw2alts/` | One `<name>.dat` per account (its `Local.dat`; 0-byte = not configured), `<name>.xml` graphics settings, an optional `upper/` template dir and `_addons/`. |
-| `~/.cache/gw2alts/` | Runtime state: overlay mount dirs (`<name>/`, `upper-<name>/`, `work-<name>/`), `<name>.pid`, `<name>.log` / `<name>.err`, `<name>.launched` stamps, `<name>.login-status` (readiness-gate outcome), `.last-login-click` (shared click-spacing stamp), `launcher.lock`. Disposable. |
+| `~/.local/share/gw2alts/` | One `<name>.dat` per account (its saved-login backup; 0-byte = not configured), `<name>.xml` graphics settings, snapshot rotation (`<name>.dat.bak` / `<name>.xml.bak`) and hash/epoch sidecar (`<name>.dat.snapshot.json`; its `epoch` field is the account stamp), an optional `upper/` template dir and `_addons/`. The backup files are the only per-account state that survives a session — overlay uppers are deleted at every supervisor exit. |
+| `~/.cache/gw2alts/` | Runtime state: overlay mount dirs (`<name>/`, `upper-<name>/`, `work-<name>/`), `<name>.pid`, `<name>.log` / `<name>.err`, `update.log`, `<name>.launched` stamps, `<name>.login-status` (readiness-gate outcome), `.last-login-click` (shared click-spacing stamp), `launcher.lock`, `using_base_install.lock` (base flock), `base-state.json` + `base-state.lock` (epoch/fingerprint and the interrupted-update / base-behind safety flags). Mostly disposable; `base-state.json` is safety state and must not be deleted or edited by hand to bypass a failed update or a base-behind classification. Legacy `update_in_progress` / `base_behind` files are folded into it and removed. |
 
 Data and runtime dirs are movable via `GW2_ALT_DATA_DIR` /
 `GW2_ALT_RUNTIME_DIR`. No passwords or credential-like data are
@@ -121,11 +127,106 @@ commented-out lines replaced, missing lines appended).
 `GW2Launcher` (launcher.py) turns the parsed config into attributes
 with the same guards: `max_clients` ≥ 1, `launch_delay` ≥ 0,
 `hunt_poll_secs` ≥ 0.5 (else 2), `login_gate_timeout_secs`
-≥ 1 (else 90), `login_click_spacing_secs` ≥ 0 (else 3), and
+≥ 1 (else 90), `refresh_login_gate_timeout_secs` ≥ 1 (else 600),
+`login_click_spacing_secs` ≥ 0 (else 3), and
 `two_fa_dismiss_delay_secs` in 0-5 (else 3),
 `two_fa_autoplay_wait_secs` in 0-60 (else 5), and
 `login_final_wait_secs` in 0-60 (else 10). The 2FA button offset
 parses to an (x, y) fraction tuple or None (unconfigured).
+
+## Base state, epoch, stamps, and launch plan
+
+`base_state.py` owns `<runtime>/base-state.json`:
+`{version, epoch, fingerprint, update_in_progress, update_detail,
+base_behind, base_behind_detail, updated_at}`. Writes are atomic
+(temp file in the runtime dir + fsync + rename + directory fsync)
+and serialized across GUI, queue, supervisors, Configure, and Update
+by a short `base-state.lock` flock; callers that also hold the
+base-install flock take that first, so lock order is consistent.
+The legacy step-2 `update_in_progress` marker file and step-3
+`base_behind` halt file fold in with OR semantics on first
+read/write and are removed only after the merged JSON state is
+durable, so a crash during migration cannot clear either flag.
+Marker semantics do not weaken in the move: the flag is set before
+`-image` starts and cleared only after `-image` and shadow-drop
+both succeed, in the same transaction that records the final
+fingerprint.
+
+Missing state is a first run: it is created at an epoch one above
+the highest known account stamp (at least 1), so existing accounts
+with epoch-0 or missing sidecars plan as needs-refresh rather than
+being assumed current. Corrupt state fails closed: ordinary reads
+report both safety flags present, launches/Configure refuse with a
+corrupt-state message, ordinary writes never overwrite the corrupt
+record (Update writes the legacy marker file as a fallback before
+`-image`), and only a fully successful Update replaces it —
+preserving the corrupt bytes as `base-state.json.corrupt-<time>`
+best-effort and initializing the epoch above known stamps.
+
+The fingerprint is exactly `Gw2.dat` size + `mtime_ns` and exe
+name + size + `mtime_ns` in the base game dir (missing files are
+nulls; appearing/disappearing is a change). It is checked at GUI
+startup, before each queue enqueue, in each supervisor before
+setup, after Configure save-back, and recorded by successful
+Update completion. A change bumps the epoch and logs which fields
+changed; no change means no bump, so a no-op Update does not force
+refreshes *if* `-image` leaves size/mtime unchanged — that mtime
+behaviour is unverified live. While `update_in_progress` is set the
+check is deferred (the base may be partial) and successful Update
+records the final fingerprint atomically with clearing the flags.
+The fingerprint is a hint, never a safety mechanism: a false bump
+costs an unnecessary writable refresh, a missed change degrades to
+an ambiguous-failure message, and neither can create disk danger —
+the flock, identity guard, and copy-up tripwire remain the safety
+mechanisms. Checking at startup/enqueue is what covers updates
+done outside the launcher (e.g. Lutris).
+
+Each account's stamp is the `epoch` field of its snapshot sidecar
+(`<name>.dat.snapshot.json`, beside the backup — the one source of
+truth): the base epoch at which its saved login was last refreshed.
+Missing/corrupt sidecar, epoch 0, and invalid values read as
+unknown. Snapshot stamps the epoch captured when the writable
+launch started (an external change during the session bumps the
+epoch at teardown check, so that snapshot correctly plans as
+needs-refresh again), and only after the new backup is durable —
+the pre-rename sidecar carries the previous stamp, so a crash
+mid-snapshot never marks an old backup refreshed. Configure
+save-back checks the fingerprint first (Configure may patch the
+base) and stamps the configured account at the resulting epoch.
+A writable launch that does not snapshot leaves the stamp behind,
+so the next plan refreshes again. Seeding inherits the backup's
+stamp and never advances it.
+
+The launch plan is a pure Qt-free function
+(`base_state.launch_plan`) of explicit disk state — backup
+verified?, stamp, epoch, upper `Gw2.dat` presence (upper dir
+directly; template/crash residue only, since uppers are ephemeral),
+interrupted-update flag, base-behind halt, corrupt state — returning
+state, mode, human "why", and recommended action. Precedence is
+fail-closed first: blocked (corrupt / interrupted update) → refuse,
+offer Update; not set up (missing/empty/unverified backup) →
+refuse, offer Set up login; holds own game copy (upper `Gw2.dat`)
+→ refuse, offer Update or Reset; needs refresh (stamp unknown,
+behind, or mismatched) → writable tripwired, or refuse while the
+base-behind halt is set; ready (stamp = epoch, no shadow) →
+read-only, unaffected by the halt. The plan is logged with its why
+at GUI startup (every account, with a clear first-run line), at
+enqueue, and in each supervisor's log/trace. The plan drives the
+single Launch button (see "One Launch action" below): it picks each
+account's mode, so there is no pressed mode to mismatch.
+
+Failure classification is likewise pure
+(`base_state.classify_failure`) and wired into supervisor
+login-status reasons, mirrored log lines, trace, and `.err`, plus
+Update failure logs. Read-only exit before a window classifies
+archive-behind → [Update]. Read-only login-sequence failure with a
+current stamp is ambiguous (pending patch, 2FA, network, throttle)
+→ [Update] / [Refresh login]. Stale/unknown stamp →
+login-not-refreshed. Writable failure → refresh-failed, stamp stays
+behind. Tripwire → base-behind (step 3). Update failure →
+update-incomplete, flag stays (step 2). Nothing auto-escalates:
+a network/2FA failure must not cause a second login by itself; the
+message names the user's options (buttons for them are step 5).
 
 ## Launch flow
 
@@ -139,11 +240,21 @@ starting the next launch: the supervisor writes
 / `exited` / `window-never-found` / `error`) when its login phase
 resolves, with an optional second line naming the reason — why a
 login sequence failed, or the game exit code — which the worker logs
-("login phase resolved (failed: no main window after login
-sequence)"), and the gate also releases when the supervisor process
-exits or after `GW2_LOGIN_GATE_TIMEOUT_SECS` (default 90 s), so a
-dead window can never wedge the queue — every wait has a timeout
-(Gw2Launcher's indefinite waits are the bug, not the feature). `GW2_MAX_CLIENTS`
+("login phase resolved (failed: ambiguous login failure …)"), and
+the gate also releases when the supervisor process exits or on a
+per-mode timeout, so a dead window can never wedge the queue —
+every wait has a timeout (Gw2Launcher's indefinite waits are the
+bug, not the feature). Read-only launches gate for
+`GW2_LOGIN_GATE_TIMEOUT_SECS` (default 90 s); writable refresh
+launches gate for `GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS` (default
+600 s), because a refresh may patch `Local.dat` before login can
+resolve and the patch size/time is unknown — 90 s can expire
+mid-patch and let the next start overlap the refresh's patch/click
+phase. The gate only serializes starts; the copy-up tripwire, the
+single-normal-launch limit, and `GW2_MAX_CLIENTS` bound actual
+concurrency/disk risk if it expires. The worker knows each launch's
+mode and selects the timeout at spawn; enqueue updates the timeouts
+a running worker uses for its next spawn. `GW2_MAX_CLIENTS`
 still caps concurrently RUNNING games and `GW2_LAUNCH_DELAY` is
 still the minimum gap between starts; the gate is additional.
 A stale status file is cleared before spawning, so a leftover from
@@ -154,29 +265,105 @@ queue is empty AND no supervisors are running. The cost is
 throughput: 21 accounts take longer wall-clock to all reach login,
 but each one lands instead of fighting the others for foreground.
 
-A normal launch (no `-shareArchive`) goes through the same queue
-with a flag (`--normal-launch` on the supervisor command): it is
-single-account (more than one name raises) and at most one normal
-launch may be queued or running — a further request is refused and
-logged. The readiness gate still applies, so a normal launch's
-login phase gates the next start like any other.
+Before queueing, the GUI path checks the base fingerprint and logs
+each account's launch plan (above); corrupt/unwritable base state
+refuses fail-closed. Launches are refused at enqueue time while
+stop-the-world update maintenance is active or an interrupted
+update is flagged — never queued into the maintenance window. The
+worker re-checks before spawning, and each supervisor re-checks
+base state and the base lock itself, so bypassing the queue does
+not bypass the gate.
+
+**One Launch action** (`launch_batch.py`, `queue.prepare_launch_batch` /
+`enqueue_batch`; the GUI's `launch_names`). The GUI has a single Launch
+button; it never asks for a launch mode. Each selected account's
+`launch_plan` is resolved into a `LaunchBatch`: `ready` accounts launch
+read-only, `needs-refresh` accounts launch writable (no `-shareArchive`,
+`--normal-launch` on the supervisor command) under the copy-up
+tripwire, `not-set-up` and `holds-own-game-copy` are refused until
+Configure / a confirmed overlay cleanup, and accounts already running or
+queued are skipped. Refresh launches are enqueued before read-only ones,
+so a stale base is discovered before any read-only client starts
+against it. Any number of writable launches may be queued or running:
+the protection against the ~94 GB archive being copied into overlays is
+the tripwire plus the serialised login gate (one account in its
+login/patch phase at a time, 600 s refresh gate), not a launch-count
+limit. Anything that must happen to the SHARED base first (an
+interrupted update, corrupt base state, or the tripwire's `base_behind`
+halt) makes the batch `needs_update`: nothing is queued, the GUI asks
+once, runs the single stop-the-world update, then re-resolves and
+resumes the same selection (`_update_outcome`, consumed on the GUI
+thread by `poll_status`). While `base_behind` is flagged every launch is
+refused at enqueue and the worker cancels everything queued (a
+read-only client against a stale archive crashes on startup); a
+successful Update clears the halt. The button label is a short
+`Launch N`; the plan sentence ("1 will refresh login first") sits on a
+hint line under it. Refresh-login (force writable) is
+Accounts → Refresh login; Update and Unmount overlays live in the
+Maintenance menu.
 
 **Supervisor** (`supervisor.py`, one process per account):
 
+0. Fail-closed base gate: check the base fingerprint (capturing
+   epoch/stamp for classification and snapshot stamping); corrupt
+   state refuses, and if `update_in_progress` is flagged, refuse
+   ("Launch refused … Update didn't finish …", mirrored to the GUI
+   log, reason in the login status, game never starts, no overlay
+   cleanup — this supervisor mounted nothing). Otherwise take the
+   **shared** base-install flock (`safety.BaseLock`,
+   `using_base_install.lock`) for the supervisor's whole life; if
+   maintenance holds it exclusive, the shared attempt is refused
+   the same way. The flag is checked first so its message wins;
+   the lock then closes the race with an update starting after the
+   check (the flag is written under the exclusive lock). The lock fd is passed to the game
+   child (`pass_fds`), so an orphaned game keeps blocking
+   maintenance after its supervisor dies — best effort through
+   the umu/Proton tree, whose fd preservation cannot be
+   guaranteed from here; the supervisor's own hold is primary.
+   Release is close-only, never `LOCK_UN`: flock lives on the
+   open file description, and an explicit unlock would drop it
+   even while the inherited game fd still holds it. The lock is
+   released last in cleanup, after unmount and upper deletion.
+   A writable launch additionally refuses before setup while the
+   `base_behind` halt is flagged (a previous writable
+   launch tripped the copy-up tripwire; the remedy is a
+   successful Update) or when free space on the runtime
+   filesystem is below the writable floor (2 GiB backstop — the
+   tripwire bounds copy-up, so the floor only covers patching,
+   cache, and logs). Read-only launches skip both checks.
 1. `check_reqs()` (fuse-overlayfs, xdotool, wine command, prefix
    exists), then `setup_dirs()` — including the drive check: the
    runtime dir and the Wine prefix must be on the same filesystem,
    or every launch copies the whole install.
-2. `setup_account()`: `fuse-overlayfs -o lowerdir=<prefix> -o
+2. `setup_account()`: identity first, then the mount. The
+   account's saved login must verify before anything is mounted
+   (`verify_account_backup`): `<name>.dat` exists, is non-empty
+   (0-byte is the unconfigured marker), and — when a snapshot
+   sidecar exists — its hash matches the sidecar's current or
+   previous hash (either slot verifies, so a crash mid-snapshot
+   still launches). Otherwise the launch is refused
+   (`IdentityRefusalError`, logged as "Launch refused …" and
+   carried in the login-status reason): launching an unconfigured
+   account would show the base install's main login through the
+   overlay's lower layer, silently presenting the wrong account.
+   Then `fuse-overlayfs -o lowerdir=<prefix> -o
    upperdir=upper-<name> -o workdir=work-<name> <runtime>/<name>`,
    verified with `os.path.ismount` (a success return that leaves
    nothing mounted raises). A stale mountpoint dir left by a crash
    is moved aside to a timestamped backup, never launched against.
-   Then the account's graphics file (`<name>.xml`, else the template
-   `GFXSettings.<exe>.xml`) and `Local.dat` are staged into the
-   overlay's `drive_c/.../AppData/Roaming/Guild Wars 2/` — a 0-byte
-   `.dat` marker is skipped, since staging it makes the game fail
-   with "unable to open archive file". An optional `data/_addons/`
+   Identity files are seeded from the verified backup (and the
+   account's `<name>.xml`, else the template
+   `GFXSettings.<exe>.xml`) into the overlay's
+   `drive_c/.../AppData/Roaming/Guild Wars 2/`: presence is
+   checked in the **upper dir directly**, never through the mount
+   (through the mount the base's `Local.dat` shows through the
+   lower layer, so a "missing" check would never fire), and the
+   account files always win — a template-upper or crash-residue
+   `Local.dat` is replaced unless already byte-identical, so it
+   can never silently become the account's identity. Seeding
+   writes into the upper before mounting (the normal path: uppers
+   are fresh each launch), or through the mount when the overlay
+   is already mounted (crash residue). An optional `data/_addons/`
    dir is copied into the game's `addons/` dir.
 3. Wine is launched as `[<wine_cmd>, <runtime>/<name>/drive_c/
    Program Files/Guild Wars 2/<game_exe>, "-shareArchive"] + flags`,
@@ -228,47 +415,142 @@ login phase gates the next start like any other.
    feature is off, `exited` / `window-never-found` when the game
    exits first, `error` on setup failure — the queue's readiness
    gate reads it (see Queue above).
+   On a writable launch the supervisor also polls the copy-up
+   tripwire (`tripwire.py`) every 0.5 s for the whole session —
+   sliced sleeps inside the hunt loop, so archive growth is
+   caught within one poll interval even while the loop idles
+   after login resolves (a mid-session growth is still a patch
+   download). It stat-walks the game-file subtree in BOTH
+   `upper-<name>` and `work-<name>` plus the whole work dir:
+   fuse-overlayfs may stage copy-up in the workdir and rename it
+   into the upper at the end, and which staging location it uses
+   could not be measured in the development sandbox (no
+   fuse-overlayfs binary, no `/dev/fuse`), so both are watched
+   regardless. Growth is baseline-relative (baseline measured
+   after setup, before the game starts; template/crash-residue
+   files do not false-trip, and a pre-existing upper `Gw2.dat`
+   is classified in the log as "holds own game copy", kept, and
+   only growth beyond it trips). Any `Gw2.dat` growth trips;
+   other game files (exe/bin/temp, addons excluded) trip beyond
+   a 128 MiB budget (a metadata touch copies the whole ~43 MB
+   exe up, so the budget tolerates benign touches; a real patch
+   trips on the archive anyway); whole-work growth trips beyond
+   512 MiB (anonymous staging). Apparent size is the trip key,
+   conservatively; allocated blocks are recorded alongside, so
+   live telemetry settles whether copy-up reflinks on btrfs. On
+   a trip the client is terminated through the normal teardown
+   (verified unmount, upper deleted with the partial copy), the
+   snapshot is forced off even if the terminated game's `wait()`
+   returns 0, the `base_behind` halt is flagged in base-state.json,
+   and the
+   classification rides one GUI-mirrored log line ("Base behind
+   … Run Update game files …"), the trace (`tripwire` events),
+   the `.err` file, and — when login had not yet resolved — the
+   login status (`base-behind` outcome). No retry. Read-only
+   launches never poll: shared mode cannot write the archive.
 5. **Cleanup is guaranteed**: signal handlers (`SIGTERM`, `SIGINT`)
    raise, and `try/finally` + `atexit` run `cleanup()`, which
    terminates the game (10 s grace, then kill), runs `wineserver -k`
-   so the overlay is not busy, unmounts, deletes the `upper-` /
-   `work-` dirs only after a *verified* unmount, and removes the pid
-   file. A killed supervisor still unmounts. A nonzero game exit is
-   retried once.
+   so the overlay is not busy, snapshots and measures the upper
+   (below), unmounts, deletes the `upper-` / `work-` dirs only
+   after a *verified* unmount, and removes the pid file. A killed
+   supervisor still unmounts. A nonzero game exit is retried once.
+   Because the upper is deleted here, the identity files are
+   snapshotted back to the account backup first — but only when
+   ALL of: the launch was writable (a read-only client's
+   `Local.dat` is never saved back), the login resolved `launched`
+   (a launch that never logged in may hold a credential-less
+   `Local.dat`), and the teardown is clean, precisely: the game's
+   final `wait()` returned 0, i.e. it exited on its own — not
+   terminated by cleanup, not killed (signal exit code), not
+   crashed (nonzero exit). The snapshot reads the upper dir
+   directly, rotates `<name>.dat` to `<name>.dat.bak` (same for
+   the GFX xml), writes the hash sidecar, then atomically replaces
+   the backup (temp + fsync + rename); the sidecar is written
+   before the backup rename and records both hashes, so a crash
+   anywhere in the sequence leaves a backup that still verifies;
+   the sidecar epoch stamp advances only after the new backup is
+   durable (above). A missing/empty overlay `Local.dat` keeps the
+   existing backup.
+   Every skip is traced with its reason; a failure is logged
+   distinctly ("Snapshot failed …") and never breaks cleanup.
+   Teardown also records upper-growth telemetry — the game-file
+   subtree size in the upper (apparent and allocated bytes) and
+   whether `Gw2.dat` is present, plus the tripwire's peak values
+   on a writable launch — in the per-account log and as a trace
+   event, the running answer to whether writable launches write
+   the archive (copy-up). Without the snapshot, a writable launch's patched
+   `Local.dat` died with the upper and the next read-only launch
+   re-seeded the stale backup and failed login ("Download
+   failed!").
 
-**Exclusive runs** (`launcher.py`: Configure / Update). One at a time,
-guarded by the `using_base_install.lock` lockfile (O_EXCL + PID;
-a dead pid's lock is stale and reclaimable). The run stages the
-account's `Local.dat` / graphics file onto the base prefix, runs the
-game there, and restores the real files on exit — even on a crash.
-A stranded `.bak` is never overwritten: it is moved to a timestamped
-backup first. Refused while the account is running in an overlay.
-The two run kinds differ at restore time: a Configure run saves the
-fresh login/settings back over the account files (that is the
-point), but an update run (`-image` in the args) never logs in, so
-it preserves them — the staged files are discarded and the base
-prefix's `.bak` is moved back, leaving the account's `.dat` /
-`.xml` untouched. (Before this, the restore moved whatever the
-updater left in the staged `Local.dat` — a credential-less rewrite
-— over the account file, wiping the saved login, and the post-run
-sync then copied the wiped file into the overlay prefix too.)
-Update runs write to `<name>.update.log`, not `<name>.log`: the
-supervisor truncates `<name>.log` on every launch, so the update
-record used to be destroyed by the next launch. A failed `-image`
-run now raises (after the restore) instead of returning normally,
-so the batch summary names the failures instead of a blanket "Batch
-update completed." — a Configure run whose game exits nonzero twice
-keeps the old return-normally behaviour. After a successful batch,
-the shadowed game files are dropped from every account's overlay
-upper dir (`Gw2.dat`, `Gw2-64.exe`, `bin/`, `bin64/` — never
-`Local.dat` / GFX): an in-overlay patch copies the game files up
-into `upper-<name>`, where they shadow the base prefix forever, so
-a base `-image` update would otherwise be invisible to that
-account. The drop edits the upper dir while unmounted only
-(deleting through the mountpoint would whiteout the lower file)
-and skips mounted/running accounts, which keep their shadows until
-their next update; it runs only when at least one `-image` run
-succeeded, since with no success the base files may be partial.
+**Base-prefix maintenance** (`launcher.py` + `queue.py`: Configure
+and Update). Both run the game writable on the shared base prefix,
+so both take the **exclusive** base flock non-blocking
+(`safety.BaseLock`); supervisors hold it shared, so maintenance is
+refused while any client runs, and a supervisor starting during
+maintenance is refused shared. The lock file is never unlinked on
+release (unlinking would split the lock across inodes); the kernel
+releases flock on holder death, so there is no stale-lock reclaim
+and no PID-reuse race. The kind of run is the method called —
+`run_configure` vs `run_update_image_locked` — never inferred from
+`-image` appearing in args (a stray `-image` in `GW2_FLAGS` is
+stripped from Configure's args with a warning).
+
+*Configure* stages one account's `Local.dat` / graphics file onto
+the base prefix (base originals moved to `.bak` first; a stranded
+`.bak` is moved to a timestamped backup, never overwritten), runs
+for a manual login, then saves the fresh files back — previous
+backup rotated to `<name>.dat.bak` / `<name>.xml.bak`, snapshot
+sidecar refreshed — and restores the base originals, even on a
+crash. Staging failure discards the partial stage and restores the
+base; the account backup is untouched. Configure is refused,
+naming the accounts, while any account is running or mounted (it
+does not close them), and while an interrupted update is flagged
+or base state is corrupt (the base may be partial; the remedy is
+Update). After save-back the fingerprint is checked and the
+configured account stamped current (above). A nonzero
+game exit does not raise — it is the user closing the game.
+
+*Update* is stop-the-world and account-independent
+(`queue.update_worker`). The GUI confirm lists running accounts
+(to be closed), queued launches (cancelled), and mounted overlays
+(unmounted and deleted); selection does not drive the count.
+Maintenance is claimed synchronously on confirm, so launches are
+refused from the click, not from thread start. The worker stops
+the queue, closes clients through the graceful close path and
+waits for supervisors to exit — graceful exit is what lets a
+writable launch snapshot; nothing is force-killed, and a client
+still running at the timeout aborts the update before anything
+starts. Then every overlay is unmounted/deleted (changing the
+lower layer under a mounted overlay is unsupported; any failure
+aborts the same way), the exclusive lock is taken (unavailable —
+orphaned game holding the inherited shared fd, external
+maintenance — aborts), and only then is `update_in_progress` set
+in base-state.json (atomic + fsynced; legacy marker fallback only
+while the JSON state is corrupt). `-image` runs **once**, staging no
+account file: the base's own `Local.dat` / GFX (the main login)
+are moved aside first and restored after, discarding whatever
+credential-less rewrite the updater left, so neither the main
+login nor any account backup/sidecar is ever at risk on the base.
+Output goes to `update.log` (one run, one log; per-account logs
+are truncated by launches). One retry on a nonzero exit, as
+before. Shadowed game files are then dropped from every
+account's upper (`Gw2.dat`, `Gw2-64.exe`, `bin/`, `bin64/` —
+never `Local.dat` / GFX; unmounted only, since deleting through
+the mountpoint would whiteout the lower file; normally a no-op
+after stop-the-world cleanup deleted the uppers, kept for
+residue). Only after `-image` **and** the shadow-drop succeed does
+successful-update completion record the final fingerprint (epoch
+bump iff it changed), clear both safety flags, and replace corrupt
+state if present — one base-state transaction. Failure,
+interruption, or a failed shadow drop leaves the flag set across
+GUI restarts: launches and Configure refuse with "Update didn't
+finish" (or the corrupt-state message) until a successful Update
+clears/replaces it, and the failure log carries the
+update-incomplete classification. An abort before the flag is
+written leaves no new flag; a pre-existing flag/corrupt state is
+likewise only cleared/replaced by success.
 
 **Window handling** (`windows.py`, `placement.py`). Everything is
 `xdotool`: `activate_window` (double-click brings the game window
@@ -456,27 +738,38 @@ this way; the raise and the later clicks still bound that case.
   it tails each running account's log file from a stored byte
   offset, matches supervisor lines by prefix ("Auto-click…",
   "Found game window…", "Skipped window…", "Window placement…",
-  "Warning: stored placement…", "2FA dismiss…"), and re-reads from
+  "Warning: stored placement…", "2FA dismiss…", "Launch refused…",
+  "Snapshot…", "Upper telemetry…", "Base behind…", "Launch plan…",
+  "Login classification…"), and re-reads from
   0 when the file shrinks (the supervisor restarts the log per
   launch attempt), so each line is mirrored exactly once and no
   game/Proton output ever reaches the GUI log. A failure carries
-  its reason in the login-status file, so the Event log reads
-  "failed: no main window after login sequence (retried LOG IN
-  once)" instead of just "failed".
+  its classification in the login-status file, so the Event log
+  reads "failed: ambiguous login failure (stamp current): pending
+  patch, 2FA, network, or throttle; choose [Update] or [Refresh
+  login]; no auto-escalation" instead of just "failed".
 * **Trace** (`trace.py`, `<runtime>/<name>.trace.jsonl`): one JSON
   object per line, appended across launches (the `launch` event,
   with the game pid, delimits launches), millisecond wall-clock
   timestamps (`ts`) plus a monotonic clock (`mono`), so a line
   correlates with the human log and with the other events in the
-  same launch. Events: `launch{pid}`, `window_found{wid, geom}`,
+  same launch. Events: `base_state{message, epoch, bumped}`,
+  `launch_plan{state, mode, why, action, stamp, epoch}`,
+  `launch{pid, normal}`, `window_found{wid, geom}`,
   `renamed{wid}`, `placement_applied{target, actual_after}` (the
   target is the stored placement from settings.json — a shared
   slot is visible here), `click_attempt{kind, point, geom,
   pointer_before, pointer_after, coverer, outcome, reason,
   restore_skipped}`, `click_skipped{kind, reason, pointer_delta}`,
   `user_active{pointer_delta}`, `size_transition{from, to}`,
-  `main_window{geom}`, `status{outcome, reason}`,
-  `gate_released{outcome}`. The trace never dedups: every skip
+  `main_window{geom}`,
+  `classification{classification, message, action, auto_escalate}`,
+  `status{outcome, reason}`, `gate_released{outcome}`,
+  `snapshot{taken, reason?, dat_bytes?, gfx_bytes?, epoch?,
+  epoch_stamped?}` (the teardown identity-snapshot decision),
+  `upper_telemetry{game_dir_present, game_dir_bytes,
+  gw2_dat_present, gw2_dat_bytes}` (upper game-dir size at
+  teardown — copy-up evidence). The trace never dedups: every skip
   attempt is recorded with its reason and timestamp, which is
   what the human log's dedup hides. The writer opens lazily and
   never raises — a failed append must not take down a launch.
@@ -561,8 +854,21 @@ events only.
 * **Account names** (`safety.py`): `[A-Za-z0-9_-]+` only, no leading
   `-`. Names flow into filesystem paths and xdotool regex searches,
   so anything with `/`, `..`, or whitespace is refused.
-* **Exclusive lock** (`safety.ExclusiveLock`): O_EXCL + PID for
-  Configure/Update; a dead pid's lock is stale and reclaimable.
+* **Base lock** (`safety.BaseLock`): shared/exclusive flock on
+  `using_base_install.lock`. Supervisors hold shared for life
+  (fd inherited by the game child as an orphan backstop);
+  Update/Configure take exclusive non-blocking. Kernel-released
+  on death; the file is never unlinked. The
+  `update_in_progress` flag in `base-state.json` blocks launches
+  and Configure after a failed/interrupted update (corrupt state
+  blocks the same way) until a successful Update clears/replaces
+  it.
+* **Copy-up tripwire** (`tripwire.py` + `safety` base-behind
+  state): writable launches poll overlay game-file growth and
+  are stopped/classified base-behind on archive copy-up, bounding
+  disk use to ~one poll interval of writes instead of a ~94 GB
+  archive copy; later writable launches halt until a successful
+  Update. See Launch flow step 4.
 * **Unmounts are verified**: `safe_unmount` tries a normal unmount,
   then a lazy one, and returns True only once the path is no longer
   a mountpoint; `upper-` / `work-` dirs are deleted only after a

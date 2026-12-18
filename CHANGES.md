@@ -13,7 +13,235 @@ screenshot (`7df9c32`), the click-robustness commit (`07c1ffc`,
 whose content was already inside the geometric-click commit), the
 `95f0683` merge, and the five hash/date bookkeeping commits were
 collapsed into the commits that replaced them. The tree is identical
+to the commits that replaced them. The tree is identical
 to the pre-squash main except for this file.
+
+On 2026-12-18 the 2026-12-13..17 commits (`ab61a01`..`6ec9d73`)
+were likewise squashed into one commit; their step sections
+below keep their original headings (hashes now historical) and
+prose, under the squashed commit's own (unreleased) section.
+
+## (unreleased) — One Launch button (step 5), patch-safe by construction
+
+The sidebar's Launch section is now just **Launch** and **Configure
+(first login)**. Launch resolves every selected account's plan into a
+mode on its own (`launch_batch.py`): current accounts launch
+read-only; accounts behind the game launch writable under the copy-up
+tripwire and stay up as the session (no separate refresh pass, no extra
+logins); unconfigured accounts are explained; leftover overlay copies of
+the game archive are removed after a confirm. When the shared install
+itself needs updating (the tripwire's base-behind halt, an interrupted
+update, corrupt base state), Launch asks once, runs the single
+stop-the-world `-image` update, and resumes the same selection — game
+files are patched once on the base, never copied per account.
+
+- Removed: "Launch normally", "Update game files" and "Unmount
+  overlays" sidebar buttons. Update game files and Unmount overlays are
+  in a new Maintenance menu; Accounts → Refresh login (writable launch)
+  forces a refresh. Stop queue is shown only while launches are pending.
+- The single-normal-launch limit is lifted (tripwire + serialised gate
+  are the protection). Base-behind now blocks every launch and cancels
+  every queued launch, not just writable ones: a read-only client
+  against a stale archive crashes on startup.
+- Button text stays short ("Launch 4"); the plan sits on a wrapped
+  hint line ("1 will refresh login first; 1 not set up.").
+- Review fixes folded in: recovery after a hard-killed Update/Configure
+  restores the base's original `Local.dat`/GFX from the stranded `.bak`
+  instead of swapping in the killed run's leftover; a GFX snapshot
+  failure no longer masquerades as a failed login snapshot; the
+  snapshot-skip reason names the game's exit code; an Update blocked by
+  an orphaned process names the holders of the base lock.
+- Update loop fixed: when the tripwire halt re-appears within 30
+  minutes of a successful update the same selection asked for, Launch
+  no longer offers the same update again. It shows the recorded reason
+  and the way out instead. The first update prompt also shows the
+  recorded reason. New Maintenance → Clear base-behind halt.
+- Tests: `test_launch_batch.py`, `test_gui_launch.py` (headless Qt),
+  `test_stranded_identity.py`; `test_dialog.py` now restores the
+  modules it stubs (it used to leave the interpreter without them,
+  which segfaults any later real-PySide6 test).
+- Tripwire false-positive fix: live data proved fuse-overlayfs copy-up
+  of `Gw2.dat` on btrfs is a reflink (the full ~94 GB archive appears
+  in the upper in under a second at zero exclusive allocation), and
+  the client opens the archive read-write on every writable launch —
+  so the apparent-size trip fired on every refresh launch of an
+  up-to-date base, classifying it "base behind" forever. The tripwire
+  now budgets *divergent* bytes (apparent minus FIEMAP shared
+  extents, stat-cached): a reflink copy-up diverges ~nothing and
+  proceeds; a client downloading a patch into the overlay diverges
+  extents and still trips at 512 MiB. Filesystems without FIEMAP
+  shared extents fall back to apparent size (the old behaviour).
+
+## 90fc164 — Base epoch, fingerprint, launch plan, failure classification, per-mode gate (2026-12-14)
+
+Step 4 of the adopted launch-path redesign, backend only: buttons
+behave as before, and the plan is logged truthfully for the later
+one-button UX. `base-state.json` in the runtime dir now holds the
+base epoch, the base fingerprint (`Gw2.dat` size + `mtime_ns`, exe
+name + size + `mtime_ns`), and the interrupted-update and
+base-behind safety flags, written atomically (temp + fsync + rename
++ directory fsync) under a short state flock. The legacy
+`update_in_progress` / `base_behind` files fold in with OR
+semantics and are removed only after the merged JSON state is
+durable; marker semantics do not weaken (set before `-image`,
+cleared only after `-image` and shadow-drop succeed, in the same
+transaction that records the final fingerprint). Missing state is
+a first run at an epoch above known account stamps; corrupt state
+fails closed (launches/Configure blocked, ordinary writes never
+overwrite it, legacy marker fallback during Update) and only a
+fully successful Update replaces it. The fingerprint is checked at
+GUI startup, before each enqueue, in each supervisor, after
+Configure save-back, and recorded on successful Update; a change
+bumps the epoch and logs the changed fields, no change means no
+bump (a no-op Update forces no refreshes if `-image` leaves
+size/mtime unchanged — unverified live). It is a hint only:
+wrongness degrades to an unnecessary refresh or an
+ambiguous-failure message, never disk danger.
+
+Per-account stamps live in the existing snapshot sidecar's `epoch`
+field. Unknown/epoch-0 stamps plan as needs-refresh (one writable
+refresh per account after upgrade); snapshot stamps the launch
+epoch only after the new backup is durable, Configure stamps
+current after its fingerprint check, a non-snapshotting writable
+launch leaves the stamp behind, and seeding inherits the backup
+stamp. The pure Qt-free launch-plan function (blocked / not set
+up / holds own game copy / needs-refresh / ready, fail-closed
+precedence) is logged with its why at startup, enqueue, and in
+each supervisor. Failure classification is likewise pure and
+wired into login-status reasons, mirrored log lines, trace, and
+`.err`: read-only exit before a window is archive-behind →
+[Update]; read-only login failure with a current stamp is
+ambiguous (pending patch, 2FA, network, throttle) → [Update] /
+[Refresh login]; stale stamp, writable failure, tripwire, and
+update failure classify distinctly. Nothing auto-escalates.
+Writable refresh launches gate the queue for
+`GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS` (default 600 s, Settings
+1-3600) instead of the read-only 90 s gate, since a refresh may
+patch `Local.dat` first; the gate only serializes starts while
+the tripwire, single-normal limit, and max-clients bound
+concurrency.
+
+## 0661128 — Copy-up tripwire for writable launches (2026-12-14)
+
+Step 3 of the adopted launch-path redesign. A writable (normal,
+no `-shareArchive`) launch against a stale base makes the client
+patch `Gw2.dat` inside its overlay; overlayfs copy-up can put a
+~94 GB archive copy in the upper. The supervisor now polls the
+game-file subtree in both `upper-<name>` and `work-<name>` (plus
+the whole work dir, in case fuse-overlayfs stages the copy there
+or anonymously — its staging location could not be measured in
+the development sandbox, which has no fuse-overlayfs binary and
+no `/dev/fuse`) every 0.5 s for the whole session, baseline-
+relative so template/crash-residue files do not false-trip and a
+pre-existing upper `Gw2.dat` is classified ("holds own game
+copy"), kept, and only growth beyond it trips. Any `Gw2.dat`
+growth trips; other game files trip beyond a 128 MiB budget (a
+metadata touch copies the whole ~43 MB exe up); whole-work
+growth trips beyond 512 MiB. Apparent size is the trip key;
+allocated blocks are recorded in telemetry/trace so live data
+settles whether copy-up reflinks on btrfs. On a trip the client
+is terminated through normal teardown (verified unmount, upper
+deleted with the partial copy), the identity snapshot is forced
+off, the base is classified behind (GUI-mirrored log line,
+`base-behind` login-status outcome when login had not resolved,
+`.err`, trace), and later writable launches halt — enqueue,
+queue worker, supervisor, and the GUI button all refuse — until
+a successful Update clears the `base_behind` halt state.
+Read-only launches never poll and are unaffected. A 2 GiB
+free-space floor refuses writable starts into a nearly-full
+disk. The single-normal-launch limit stays until the tripwire is
+live-proven. Teardown telemetry gains allocated bytes and the
+tripwire's peak values.
+
+## b19894a — Base lock and stop-the-world update (2026-12-13)
+
+Step 2 of the launch-path redesign. The base install is shared
+mutable state, but maintenance used to be per-account and
+pid-file-guarded: Update ran `-image` once per selected account
+with that account's login staged on the base (preserved around
+the updater's credential-less rewrite, but still staged), other
+accounts' overlays stayed mounted while the lower layer changed
+under them, and nothing blocked a launch from starting mid-update
+or after an interrupted one.
+
+One flock now arbitrates the base (`safety.BaseLock` on
+`using_base_install.lock`, replacing the O_EXCL + PID
+`ExclusiveLock`): every supervisor holds it shared for its whole
+life — the fd is passed to the game child, so an orphaned game
+keeps blocking maintenance after its supervisor dies (best effort
+through the umu/Proton tree) — and Update/Configure take it
+exclusive non-blocking. A supervisor that cannot take the shared
+lock refuses the launch, as does one that finds the new
+`update_in_progress` marker. Release is close-only, never
+`LOCK_UN`, so the inherited game fd keeps the lock after the
+supervisor releases its own.
+
+Update is stop-the-world and account-independent: the confirm
+lists running accounts, queued launches, and mounted overlays;
+maintenance is claimed synchronously on confirm so launches are
+refused from the click; clients are closed gracefully (which is
+what lets a writable launch snapshot — nothing is force-killed,
+and a client that will not close aborts the update before it
+starts); every overlay is unmounted/deleted; then, under the
+exclusive lock, the marker is written and fsynced and `-image`
+runs once, staging no account file. The base's own `Local.dat` /
+GFX (the main login) are moved aside and restored around the
+run, discarding the updater's credential-less rewrite, so no
+login — main or account — is ever at risk on the base. Shadowed
+game files are dropped for every account, and the marker is
+cleared only after `-image` and the drop both succeed; failure
+or interruption leaves launches and Configure blocked with
+"Update didn't finish" across GUI restarts until a successful
+Update clears it. An abort before the marker is written (client
+will not close, overlay will not unmount, lock unavailable,
+Configure running) leaves no new marker and never runs `-image`.
+Configure routes through the same exclusive wrapper, refused
+with the running/mounted accounts named, and the run kind is now
+the method called (`run_configure` /
+`run_update_image_locked`) instead of `"-image" in args` — a stray
+`-image` in `GW2_FLAGS` is stripped from Configure's args with a
+warning. Update output goes to a single `update.log`.
+
+## ab61a01 — Upper-level seeding, identity guard, atomic snapshot, upper telemetry (2026-12-13)
+
+Step 1 of the launch-path redesign. Overlay uppers are deleted at
+every supervisor exit, so the account backup files are the only
+per-account state that survives a session — but nothing saved a
+writable launch's patched `Local.dat` back to them: the patch died
+with the upper, the next read-only launch re-seeded the stale
+backup, and login failed with "Download failed!" even after a
+successful normal launch. The same staging path had an identity
+leak: an unconfigured account (0-byte `.dat`) staged nothing, so
+the base install's main login showed through the overlay's lower
+layer and could be presented as that account's login.
+
+`setup_account` now verifies the saved login before mounting
+(exists, non-empty, hash matches the snapshot sidecar when one
+exists — current or previous hash, so a crash mid-snapshot still
+verifies) and refuses the launch otherwise ("Launch refused …",
+mirrored to the GUI event log, remedy named: Configure). Identity
+files are seeded from the verified backup with presence checked
+in the upper dir directly, never through the mount; the account
+files always win over a template-upper or crash-residue
+`Local.dat`. At teardown, after `wineserver -k` and before the
+upper is deleted, the overlay `Local.dat` + GFX are snapshotted
+back to the backup — only for a writable launch whose login
+resolved `launched` and whose game exited cleanly on its own
+(final `wait()` returned 0); read-only launches, failed logins,
+kills, and crashes never snapshot, so a scrubbed or torn file can
+never clobber the good saved login. The snapshot rotates the
+previous backup to `<name>.dat.bak` / `<name>.xml.bak`, writes a
+hash sidecar (`<name>.dat.snapshot.json`, with an epoch field
+reserved for the later base-epoch step), and replaces the backup
+atomically (temp + fsync + rename). Configure's save-back rotates
+the same way and refreshes the sidecar, so the login it just set
+up verifies on the next launch; update runs leave both untouched.
+Teardown also records upper-growth telemetry (game-dir subtree
+size in the upper, `Gw2.dat` presence) in the per-account log and
+trace — the running answer to whether writable launches write
+the archive. Rename/delete carry the rotation and sidecar files.
+362 tests pass (22 new); the key seeding-refusal and
+snapshot-condition tests fail with the source changes stashed.
 
 ## afdb5e4 — Normal launch (no -shareArchive), shadowed-file drop, surfaced update failures (2026-12-10)
 

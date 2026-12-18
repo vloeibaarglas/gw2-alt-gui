@@ -16,7 +16,10 @@ on login resolution instead of slot availability:
   ran out with no main window), "disabled" (auto-click off; the
   window was placed), "exited" (the game exited before the sequence
   resolved), "window-never-found" (the game exited without any
-  window), or "error" (setup failed before the game started).
+  window), "error" (setup failed before the game started), or
+  "base-behind" (the copy-up tripwire stopped a writable launch
+  that started patching Gw2.dat in its overlay; the reason names
+  the remedy — run Update).
   "clicked" and "gave-up" are legacy outcomes from the old
   verify-and-retry click flow — nothing writes them anymore, but a
   stale file holding one still parses, so the gate is not wedged by
@@ -53,6 +56,7 @@ LOGIN_STATUS_OUTCOMES = (
     "exited",
     "window-never-found",
     "error",
+    "base-behind",
 )
 
 

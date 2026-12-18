@@ -1,7 +1,12 @@
-"""Safety helpers (see CHANGES.md / the audit): account-name
-validation, the exclusive-mode lockfile, verified unmounts, timestamped
-backups instead of overwriting .bak files, and memory-limit commands."""
+"""Safety helpers: account-name validation, the shared/exclusive
+base-install flock, verified unmounts, timestamped backups instead
+of overwriting .bak files, and memory-limit commands.
+
+The interrupted-update and base-behind flags live in
+``base-state.json`` (see base_state.py); the marker/halt helpers
+below are compatibility wrappers over that one durable record."""
 import datetime
+import fcntl
 import getpass
 import os
 import re
@@ -9,6 +14,7 @@ import shutil
 import time
 from pathlib import Path
 
+from . import base_state as _base_state
 from .proc import run_cmd
 
 
@@ -118,85 +124,120 @@ def pid_file_is_live(pid_file):
     return True
 
 
-def _pid_is_launcher_or_supervisor(pid):
-    """Cmdline identity for a lock holder pid: True when it looks like
-    this launcher (or one of its supervisors), False when it is
-    clearly something else, None when the cmdline cannot be read —
-    the caller then falls back to liveness alone."""
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            raw = f.read()
-    except Exception:
-        return None
-    text = raw.decode(errors="replace")
-    return "gw2_alt_gui" in text or "gw2-alt-gui" in text
+BASE_LOCK_NAME = "using_base_install.lock"
 
 
-EXCLUSIVE_LOCK_NAME = "using_base_install.lock"
+class BaseLockUnavailable(Exception):
+    """The base-install flock could not be taken in the requested
+    mode. Supervisors treat this as a launch refusal (fail closed);
+    Update/Configure treat it as a maintenance refusal."""
 
-class ExclusiveLock:
-    """O_EXCL lockfile for exclusive (base-prefix) operations.
 
-    Records the holder pid; a lock whose pid is dead is stale and is
-    reclaimed. Only the holder may release it.
+class UpdateInProgressError(Exception):
+    """An interrupted update is flagged in base-state.json (or the
+    state is corrupt). Launches and Configure are refused until a
+    successful Update clears/replaces it."""
+
+
+class BaseLock:
+    """Shared/exclusive ``fcntl.flock`` on the base-install lockfile.
+
+    Every supervisor holds a shared lock for its whole life, so any
+    number of overlay clients coexist; Update and Configure take the
+    exclusive lock non-blocking and are refused while a supervisor
+    (or another maintenance run) holds the file. The kernel releases
+    flock when the last fd for the open file description closes, so
+    a crashed holder never leaves a stale lock and there is no PID
+    reuse race. The lock file itself is deliberately never unlinked
+    on release: unlinking while another process holds an fd to the
+    old inode would let a third process create and lock a different
+    inode, splitting the lock.
+
+    The fd is inheritable and supervisors pass it to the game child
+    with ``pass_fds``. If the supervisor dies but the game survives,
+    the inherited fd keeps the shared lock held and Update stays
+    blocked. Whether every layer of the umu/Proton process tree
+    preserves that fd into the final game process is not something
+    this code can guarantee; the supervisor's own hold is the
+    primary mechanism and inheritance is the orphan backstop.
     """
-    def __init__(self, runtime_dir):
-        self.path = Path(runtime_dir) / EXCLUSIVE_LOCK_NAME
-        self.acquired = False
+
+    def __init__(self, runtime_dir, mode="exclusive", operation=None,
+                 account=None):
+        if mode not in ("shared", "exclusive"):
+            raise ValueError(f"unknown base lock mode {mode!r}")
+        self.path = Path(runtime_dir) / BASE_LOCK_NAME
+        self.mode = mode
+        self.operation = operation
+        self.account = account
+        self._fd = None
+
+    @property
+    def fd(self):
+        """The held lock fd, or None. Supervisors pass this to the
+        game child so an orphaned game keeps blocking maintenance."""
+        return self._fd
+
+    @property
+    def held(self):
+        return self._fd is not None
 
     def acquire(self):
-        for _ in range(2):
+        if self._fd is not None:
+            return self
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # No O_CLOEXEC: inheritance by the game child is deliberate
+        # (see the class docstring). Other children spawned by the
+        # holder do not inherit it unless explicitly passed, because
+        # subprocess defaults to close_fds=True.
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            os.set_inheritable(fd, True)
+            operation = (fcntl.LOCK_SH if self.mode == "shared"
+                         else fcntl.LOCK_EX)
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            if self.mode == "shared":
+                detail = ("base-install maintenance (Update or "
+                          "Configure) is running")
+            else:
+                detail = ("a game client, supervisor, Update, or "
+                          "Configure is using the base install")
+            raise BaseLockUnavailable(
+                f"Could not take the {self.mode} base-install lock: "
+                f"{detail}. Refusing to continue.")
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+        if self.mode == "exclusive":
+            # Diagnostics only; never used to judge staleness.
             try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                try:
-                    os.write(fd, str(os.getpid()).encode())
-                finally:
-                    os.close(fd)
-                self.acquired = True
-                return self
-            except FileExistsError:
-                try:
-                    holder = int(self.path.read_text().strip())
-                except Exception:
-                    holder = None
-                if holder is not None:
-                    try:
-                        os.kill(holder, 0)
-                    except ProcessLookupError:
-                        pass  # stale lock: pid is dead, reclaim below
-                    except PermissionError:
-                        raise Exception(
-                            f"An exclusive operation is already running (PID {holder}). "
-                            "Refusing to run a second one."
-                        )
-                    else:
-                        # Alive — but is it really this launcher? A dead
-                        # holder pid reused by an unrelated process
-                        # would falsely block acquisition forever, so
-                        # check the cmdline identity; an unreadable
-                        # cmdline falls back to liveness alone.
-                        if _pid_is_launcher_or_supervisor(holder) is not False:
-                            raise Exception(
-                                f"An exclusive operation is already running (PID {holder}). "
-                                "Refusing to run a second one."
-                            )
-                        # Pid reused by something else: stale, reclaim.
-                # Stale or unreadable lock: remove and retry once.
-                try:
-                    self.path.unlink()
-                except FileNotFoundError:
-                    pass
-        raise Exception(f"Could not acquire exclusive lock at {self.path}")
+                label = self.operation or "exclusive"
+                if self.account:
+                    label = f"{label} {self.account}"
+                os.ftruncate(fd, 0)
+                os.write(fd, f"{os.getpid()} {label}\n".encode())
+                os.fsync(fd)
+            except Exception:
+                pass
+        return self
 
     def release(self):
-        if not self.acquired:
+        if self._fd is None:
             return
+        fd = self._fd
+        self._fd = None
+        # Close only, never LOCK_UN: flock locks live on the open
+        # file description, and an explicit unlock through this fd
+        # would drop the lock even while a game child still holds
+        # the inherited fd — defeating the orphan backstop. Closing
+        # releases exactly when the last inherited fd closes.
         try:
-            if self.path.exists() and self.path.read_text().strip() == str(os.getpid()):
-                self.path.unlink()
+            os.close(fd)
         except Exception:
             pass
-        self.acquired = False
 
     def __enter__(self):
         return self.acquire()
@@ -204,6 +245,101 @@ class ExclusiveLock:
     def __exit__(self, *exc):
         self.release()
         return False
+
+
+def base_lock_holders(runtime_dir):
+    """Best-effort list of (pid, command name) for processes that hold
+    an fd on the base-install lockfile — the supervisors, orphaned
+    games, and lingering wineservers that keep maintenance blocked.
+    flock itself cannot say who holds it, and "an orphaned game may
+    hold it" gives the user nothing to act on. Scans /proc; processes
+    that cannot be inspected are skipped, so this can miss holders
+    but never raises or reports a non-holder. Diagnostics only: the
+    lock, not this list, is the safety mechanism."""
+    holders = []
+    try:
+        target = os.stat(Path(runtime_dir) / BASE_LOCK_NAME)
+    except Exception:
+        return holders
+    me = os.getpid()
+    try:
+        pids = [e for e in os.listdir("/proc") if e.isdigit()]
+    except Exception:
+        return holders
+    for entry in pids:
+        pid = int(entry)
+        if pid == me:
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    st = os.stat(f"/proc/{pid}/fd/{fd}")
+                except Exception:
+                    continue
+                if (st.st_ino, st.st_dev) == (target.st_ino,
+                                              target.st_dev):
+                    try:
+                        with open(f"/proc/{pid}/comm") as f:
+                            comm = f.read().strip()
+                    except Exception:
+                        comm = "?"
+                    holders.append((pid, comm))
+                    break
+        except Exception:
+            continue
+    return sorted(holders)
+
+
+def describe_base_lock_holders(runtime_dir):
+    """One-line, user-facing form of base_lock_holders ("" when none
+    could be identified)."""
+    holders = base_lock_holders(runtime_dir)
+    if not holders:
+        return ""
+    return ("Holding the base lock: "
+            + ", ".join(f"{comm} (pid {pid})" for pid, comm in holders)
+            + ".")
+
+
+def update_marker_path(runtime_dir):
+    """Path carrying the interrupted-update flag: base-state.json.
+
+    The legacy ``update_in_progress`` file is folded into that JSON
+    record on first read/write and removed only after the merged
+    state is durable.  It reappears only as a fallback while the
+    JSON state itself is corrupt (see base_state.py)."""
+    return _base_state.base_state_path(runtime_dir)
+
+
+def update_marker_present(runtime_dir):
+    return _base_state.update_in_progress_present(runtime_dir)
+
+
+def write_update_marker(runtime_dir):
+    """Set + fsync the interrupted-update flag in base-state.json.
+    Called under the exclusive base lock, immediately before
+    `-image` starts: from this point, a crash or failure must leave
+    launches blocked until a successful Update clears the flag.
+    The flag is cleared only by successful-update completion (or
+    this module's clear wrapper in tests/maintenance paths), never
+    by a failed or aborted update."""
+    return _base_state.set_update_in_progress(runtime_dir)
+
+
+def clear_update_marker(runtime_dir):
+    """Clear the interrupted-update flag in base-state.json.
+
+    Corrupt base state raises instead of clearing: only a fully
+    successful Update may replace corrupt state."""
+    return _base_state.clear_update_in_progress(runtime_dir)
+
+
+def update_in_progress_message():
+    return ("Update didn't finish: a previous game-file update was "
+            "interrupted or failed, so the base install may be "
+            "incomplete. Run Update game files and let it succeed "
+            "before launching or configuring accounts.")
+
 
 def build_memory_limit_cmd(config):
     """systemd-run scope capping RAM per account (upstream GW2_MEMORY_MAX)."""
@@ -226,3 +362,55 @@ def build_memory_limit_cmd(config):
     if config.get('GW2_MEMORY_SWAP'):
         cmd += ["-p", f"MemorySwapMax={config['GW2_MEMORY_SWAP']}"]
     return cmd
+
+
+
+
+class BaseBehindError(Exception):
+    """The copy-up tripwire classified the base install as behind
+    (a writable launch started patching Gw2.dat in its overlay).
+    Writable launches are refused until a successful Update
+    clears the state; read-only launches are unaffected."""
+
+
+def base_behind_path(runtime_dir):
+    """Path carrying the base-behind halt: base-state.json.
+
+    The legacy ``base_behind`` file is folded into that JSON record
+    on first read/write and removed only after the merged state is
+    durable.  It reappears only as a fallback while the JSON state
+    itself is corrupt (see base_state.py)."""
+    return _base_state.base_state_path(runtime_dir)
+
+
+def base_behind_present(runtime_dir):
+    return _base_state.base_behind_present(runtime_dir)
+
+
+def write_base_behind(runtime_dir, account, detail):
+    """Record the base-behind classification in base-state.json
+    (atomic + fsynced, so it survives a GUI/supervisor crash)."""
+    return _base_state.set_base_behind(runtime_dir, account, detail)
+
+
+def read_base_behind_detail(runtime_dir):
+    """The recorded classification detail, or None when absent.
+    Corrupt base state returns the fail-closed corrupt message."""
+    return _base_state.base_behind_detail(runtime_dir)
+
+
+def clear_base_behind(runtime_dir):
+    """Clear the halt state after a successful Update. Returns
+    True when a state was present (so the caller can log that
+    writable launches are re-enabled).  Corrupt base state raises:
+    only successful-update completion may replace it."""
+    return _base_state.clear_base_behind(runtime_dir)
+
+
+def base_behind_message():
+    return ("Base install is behind: a refresh launch started "
+            "patching Gw2.dat inside its overlay and was stopped so "
+            "the archive is not duplicated into every account. Run "
+            "Update game files (Maintenance menu) and let it "
+            "succeed; Launch resumes afterwards. Launches are "
+            "blocked until the update succeeds.")

@@ -42,7 +42,14 @@ def _stub_module(name, attr_names):
 
 @pytest.fixture
 def dialog_helpers():
-    sys.modules.pop("gw2_alt_gui.gui.dialog", None)
+    # Restore, don't just pop: when real PySide6 (or the real dialog
+    # module) was imported before this fixture ran, dropping it from
+    # sys.modules makes a later import load a second copy of Qt's
+    # extension modules, which segfaults the interpreter.
+    dialog_name = "gw2_alt_gui.gui.dialog"
+    gui_package = sys.modules.get("gw2_alt_gui.gui")
+    saved_dialog = sys.modules.pop(dialog_name, None)
+    saved_attr = getattr(gui_package, "dialog", None)
     stubs = {
         "PySide6": types.ModuleType("PySide6"),
         "PySide6.QtCore": _stub_module("PySide6.QtCore", _QTCORE_NAMES),
@@ -50,6 +57,7 @@ def dialog_helpers():
         "PySide6.QtWidgets": _stub_module(
             "PySide6.QtWidgets", _QTWIDGETS_NAMES),
     }
+    saved_modules = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)
     try:
         from gw2_alt_gui.gui.dialog import (
@@ -61,9 +69,16 @@ def dialog_helpers():
         yield (_spin_maximum, validate_aspect_ratio,
                validate_flags_value, validate_offset_frac)
     finally:
-        sys.modules.pop("gw2_alt_gui.gui.dialog", None)
-        for name in stubs:
-            sys.modules.pop(name, None)
+        sys.modules.pop(dialog_name, None)
+        if saved_dialog is not None:
+            sys.modules[dialog_name] = saved_dialog
+            if gui_package is not None and saved_attr is not None:
+                gui_package.dialog = saved_attr
+        for name, original in saved_modules.items():
+            if original is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
 
 
 def test_spin_maximum_raised_to_cover_current(dialog_helpers):

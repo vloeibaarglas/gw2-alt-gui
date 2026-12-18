@@ -626,3 +626,34 @@ def test_load_config_2fa_delay_range(tmp_path, monkeypatch):
     config = _load_config_with(tmp_path, monkeypatch,
         'export GW2_2FA_DISMISS_DELAY_SECS="5"\n')
     assert config["GW2_2FA_DISMISS_DELAY_SECS"] == 5
+
+
+def test_refresh_gate_timeout_option_present_and_parsed(
+        tmp_path, monkeypatch):
+    # Step 4: writable refresh launches gate longer than read-only.
+    from gw2_alt_gui.config import SETTINGS_OPTIONS, load_config
+    names = [name for name, _ in CONFIG_DEFAULTS]
+    assert "GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS" in names
+    assert "GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS" in (
+        config_mod.CONFIG_TAIL_NAMES)
+    assert 'export GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS="600"' in (
+        _config_tail_lines())
+    by_name = {o["name"]: o for o in SETTINGS_OPTIONS}
+    opt = by_name["GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS"]
+    assert opt["kind"] == "int"
+    assert opt["default"] == "600"
+    assert opt["min"] == 1
+    assert opt["max"] == 3600
+    cfg = tmp_path / "config.sh"
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_LOGIN_GATE_TIMEOUT_SECS="45"\n'
+        'export GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS="900"\n')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", cfg)
+    config = load_config()
+    assert config["GW2_LOGIN_GATE_TIMEOUT_SECS"] == 45
+    assert config["GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS"] == 900
+    cfg.write_text(
+        'export GW2_BASE_WINEPREFIX="/some/prefix"\n'
+        'export GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS="bogus"\n')
+    assert load_config()["GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS"] == 600

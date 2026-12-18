@@ -46,6 +46,7 @@ CONFIG_DEFAULTS = [
     ("GW2_AUTO_CLICK_LOGIN", '"0"'),
     ("GW2_HUNT_POLL_SECS", '"2"'),
     ("GW2_LOGIN_GATE_TIMEOUT_SECS", '"90"'),
+    ("GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS", '"600"'),
     ("GW2_LOGIN_CLICK_SPACING_SECS", '"3"'),
     ("GW2_2FA_DISMISS_DELAY_SECS", '"3"'),
     ("GW2_2FA_AUTOPLAY_WAIT_SECS", '"5"'),
@@ -63,6 +64,7 @@ CONFIG_TAIL_NAMES = (
     "GW2_AUTO_CLICK_LOGIN",
     "GW2_HUNT_POLL_SECS",
     "GW2_LOGIN_GATE_TIMEOUT_SECS",
+    "GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS",
     "GW2_LOGIN_CLICK_SPACING_SECS",
     "GW2_2FA_DISMISS_DELAY_SECS",
     "GW2_2FA_AUTOPLAY_WAIT_SECS",
@@ -82,7 +84,8 @@ CONFIG_DEFAULT_COMMENTS = {
     "GW2_GRID_AR": "Target aspect ratio for Grid Layout, e.g. 16:9.",
     "GW2_AUTO_CLICK_LOGIN": 'Set to "1" to run the login sequence (one LOG IN click, then the 2FA dismiss clicks and the main-window check) after the login window appears. Off by default.',
     "GW2_HUNT_POLL_SECS": "Seconds between game-window searches while hunting for a window.",
-    "GW2_LOGIN_GATE_TIMEOUT_SECS": "Longest the queue waits for one account's login phase before starting the next launch.",
+    "GW2_LOGIN_GATE_TIMEOUT_SECS": "Longest the queue waits for one read-only account's login phase before starting the next launch.",
+    "GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS": "Longest the queue waits for one writable refresh launch's login phase before starting the next launch. Longer than the read-only gate because a refresh may patch Local.dat first; the gate only serializes starts, while the tripwire and max-clients bound concurrency.",
     "GW2_LOGIN_CLICK_SPACING_SECS": "Minimum gap between LOG IN clicks across accounts.",
     "GW2_2FA_DISMISS_DELAY_SECS": "Seconds to wait after the LOG IN click before the first 2FA dismiss click. The login transition takes instant to 5 s, so the first click can land during it — the second 2FA click is the safety net for that. Range 0-5 s.",
     "GW2_2FA_AUTOPLAY_WAIT_SECS": "Seconds to wait after the first 2FA click for the window to disappear / the main window to appear (the READY screen's auto-play timer is ~5 s). If the window is still there, the 2FA button is clicked again. Range 0-60 s.",
@@ -369,6 +372,7 @@ def load_config():
     echo "CONF_AUTOCLICK::$GW2_AUTO_CLICK_LOGIN"
     echo "CONF_HUNTPOLL::$GW2_HUNT_POLL_SECS"
     echo "CONF_GATETIMEOUT::$GW2_LOGIN_GATE_TIMEOUT_SECS"
+    echo "CONF_REFRESHGATETIMEOUT::$GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS"
     echo "CONF_SPACING::$GW2_LOGIN_CLICK_SPACING_SECS"
     echo "CONF_2FADELAY::$GW2_2FA_DISMISS_DELAY_SECS"
     echo "CONF_2FAAUTOPLAY::$GW2_2FA_AUTOPLAY_WAIT_SECS"
@@ -408,6 +412,7 @@ def load_config():
         'GW2_AUTO_CLICK_LOGIN': False,
         'GW2_HUNT_POLL_SECS': 2,
         'GW2_LOGIN_GATE_TIMEOUT_SECS': 90,
+        'GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS': 600,
         'GW2_LOGIN_CLICK_SPACING_SECS': 3.0,
         'GW2_2FA_DISMISS_DELAY_SECS': 3,
         'GW2_2FA_AUTOPLAY_WAIT_SECS': 5,
@@ -462,12 +467,23 @@ def load_config():
             except ValueError:
                 pass
         elif key == 'CONF_GATETIMEOUT' and val:
-            # Longest the queue waits for one login phase. Below 1 s
-            # the gate would never hold — keep the 90 s default.
+            # Longest the queue waits for one read-only login phase.
+            # Below 1 s the gate would never hold — keep the 90 s
+            # default.
             try:
                 secs = float(val)
                 if secs >= 1:
                     config['GW2_LOGIN_GATE_TIMEOUT_SECS'] = secs
+            except ValueError:
+                pass
+        elif key == 'CONF_REFRESHGATETIMEOUT' and val:
+            # Writable refresh gate: a patching Local.dat refresh
+            # can take far longer than a read-only login, so the
+            # default is 600 s. Below 1 s keep that default.
+            try:
+                secs = float(val)
+                if secs >= 1:
+                    config['GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS'] = secs
             except ValueError:
                 pass
         elif key == 'CONF_SPACING' and val:
@@ -603,7 +619,10 @@ SETTINGS_OPTIONS = [
      "label": "Window hunt interval (s)", "help": "Seconds between game-window searches while hunting for a window. Shorter finds the window sooner.",
      "section": "Launcher"},
     {"name": "GW2_LOGIN_GATE_TIMEOUT_SECS", "kind": "int", "default": "90", "min": 1, "max": 600,
-     "label": "Login gate timeout (s)", "help": "Longest the queue waits for one account's login phase before starting the next launch.",
+     "label": "Login gate timeout (s)", "help": "Longest the queue waits for one read-only account's login phase before starting the next launch.",
+     "section": "Launcher"},
+    {"name": "GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS", "kind": "int", "default": "600", "min": 1, "max": 3600,
+     "label": "Refresh gate timeout (s)", "help": "Longest the queue waits for one writable refresh launch's login phase before starting the next launch. Longer because a refresh may patch Local.dat first; the gate only serializes starts, while the copy-up tripwire and max clients bound concurrency.",
      "section": "Launcher"},
     {"name": "GW2_LOGIN_CLICK_SPACING_SECS", "kind": "float", "default": "3", "min": 0, "max": 30,
      "label": "Click spacing (s)", "help": "Minimum gap between LOG IN clicks across accounts (per-IP login throttle backstop).",

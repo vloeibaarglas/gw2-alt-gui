@@ -56,6 +56,25 @@ events in the same launch):
 * gate_released{outcome} — the status write released the queue
   gate; the next account may start. Emitted right after `status`
   because the file write IS the release.
+* snapshot{taken, reason?, dat_bytes?, gfx_bytes?} — the teardown
+  identity snapshot decision: taken (with the backed-up sizes) or
+  skipped/failed with the reason (read-only launch, login outcome,
+  unclean exit, or the failure). Emitted in cleanup, before the
+  upper is deleted.
+* upper_telemetry{game_dir_present, game_dir_bytes,
+  game_dir_allocated_bytes, gw2_dat_present, gw2_dat_bytes,
+  gw2_dat_allocated_bytes, peak_*} — the game-file subtree size in
+  the upper at teardown, measured directly (apparent and allocated
+  bytes; allocated far below apparent would prove reflink copy-up).
+  Writable launches add peak_* fields from the tripwire's polling.
+  The running answer to whether writable launches write the
+  archive (copy-up).
+* tripwire{phase, ...} — copy-up tripwire events on a writable
+  launch: phase "baseline" (measurement before the game starts,
+  including a pre-existing upper Gw2.dat — the "holds own game
+  copy" state) and phase "tripped" (reason, growth, and the
+  baseline/current measurements; the client was killed and the
+  base classified behind).
 
 The writer never raises: a failed append (unwritable runtime dir,
 a full disk) must not take down a launch. The file is opened

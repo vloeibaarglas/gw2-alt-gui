@@ -14,6 +14,7 @@ Layout (see theme.py for colours and the stylesheet):
 """
 import os
 import threading
+import time
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter
@@ -42,6 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..base_state import format_fingerprint_check
 from ..config import (
     load_config,
     load_settings,
@@ -63,14 +65,26 @@ from ..placement import (
 )
 from ..queue import (
     account_status,
-    enqueue_launches,
+    begin_maintenance,
+    end_maintenance,
+    enqueue_batch,
+    is_maintenance_active,
+    maintenance_account_snapshot,
     mark_configuring,
+    prepare_launch_batch,
+    queued_count,
     stop_launch_queue,
     unmark_configuring,
-    update_batch_worker,
+    update_worker,
 )
 from ..supervisor_log import tail_supervisor_log
-from ..safety import pid_file_is_live, validate_account_name
+from ..safety import (
+    base_behind_present,
+    clear_base_behind,
+    pid_file_is_live,
+    read_base_behind_detail,
+    validate_account_name,
+)
 from ..tracking import format_last_launched, format_last_launched_absolute
 from ..windows import (
     activate_window,
@@ -184,6 +198,17 @@ def _button(text, tooltip=None, role=None, slot=None):
 
 
 class GW2Window(QMainWindow):
+    # A tripwire halt this soon after a successful Update is the
+    # Update not working, not a new game patch.
+    _RETRIP_WINDOW_SECS = 1800
+
+    _LAUNCH_TOOLTIP = (
+        "Launch the selected accounts. Each account is started the "
+        "right way automatically: read-only when its login is current "
+        "(no disk growth), a writable refresh first when the game was "
+        "patched. If the shared install itself needs updating, you "
+        "are asked once and the launch continues afterwards.")
+
     def __init__(self, config):
         super().__init__()
         self.setWindowTitle("GW2 Multibox Launcher")
@@ -200,6 +225,21 @@ class GW2Window(QMainWindow):
         # supervisor_log.py): only running accounts hold an offset,
         # so a stopped account restarts clean on its next launch.
         self._sup_log_offsets = {}
+        # The most recent Launch request (names, force_refresh): the
+        # batch to resume after a game-file update the launch asked
+        # for, whether the user clicked Launch on a stale base or the
+        # copy-up tripwire stopped a refresh client mid-batch.
+        self._last_launch_request = None
+        # Set by the update thread, consumed on the GUI thread by
+        # poll_status: (success, resume_request_or_None).
+        self._update_outcome = None
+        # One Update prompt per base-behind halt.
+        self._base_behind_prompted = False
+        # When the last Update that a launch asked for succeeded
+        # (monotonic). A halt that re-appears within
+        # _RETRIP_WINDOW_SECS means that Update did not cure it, so
+        # offering the same Update again would just loop.
+        self._update_done_at = None
 
         self.theme_scheme = normalize_theme_scheme(
             config.get("GW2_THEME", "system"))
@@ -228,15 +268,21 @@ class GW2Window(QMainWindow):
         splitter.setStretchFactor(1, 0)
         splitter.setSizes([740, 252])
 
+        setup_ok = True
         try:
             self.launcher.setup_dirs()
         except Exception as e:
+            setup_ok = False
             QMessageBox.critical(self, "Setup Error", str(e))
 
         try:
             self.launcher.check_reqs()
         except Exception as e:
+            setup_ok = False
             QMessageBox.critical(self, "Missing Requirements", str(e))
+
+        if setup_ok:
+            self._log_startup_base_state()
 
         if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not self.launcher.disable_wayland_warning:
             QMessageBox.warning(self, "Wayland Session",
@@ -259,7 +305,10 @@ class GW2Window(QMainWindow):
     # UI construction
     # ------------------------------------------------------------------
     def _build_menu(self):
-        # Accounts | Layout | Settings | View. No keyboard shortcuts.
+        # Accounts | Layout | Maintenance | Settings | View. No keyboard
+        # shortcuts. The sidebar keeps only Launch and Configure;
+        # Update game files and Unmount overlays are rare repair/
+        # maintenance actions and live in Maintenance.
         # Every item calls an existing handler (or a footer quick-select
         # slot); nothing from the old menus was dropped, only moved:
         #   Account: Add/Rename/Delete      -> Accounts
@@ -277,6 +326,15 @@ class GW2Window(QMainWindow):
         menu_accounts.addAction("Rename…", lambda: self.rename_account())
         menu_accounts.addAction("Delete…", lambda: self.delete_account())
         menu_accounts.addSeparator()
+        self.act_refresh_login = menu_accounts.addAction(
+            "Refresh login (writable launch)",
+            lambda: self.do_action("refresh"))
+        self.act_refresh_login.setToolTip(
+            "Force a writable launch of the selected accounts so the "
+            "client re-saves its login, e.g. after a read-only launch "
+            "failed with 'Download failed!' although Launch thought "
+            "the account was current.")
+        menu_accounts.addSeparator()
         menu_accounts.addAction("Select all", self.select_all)
         menu_accounts.addAction("Select running", self.select_running)
         menu_accounts.addAction("Clear selection", self.tree_clear_selection)
@@ -286,6 +344,28 @@ class GW2Window(QMainWindow):
         menu_layout.addAction("Reset window position", lambda: self.clear_placement())
         menu_layout.addSeparator()
         menu_layout.addAction("Grid layout", self.arrange_grid)
+
+        menu_maint = menubar.addMenu("Maintenance")
+        self.act_update = menu_maint.addAction(
+            "Update game files…", lambda: self.do_action("update"))
+        self.act_update.setToolTip(
+            "Stop the world and run the updater (-image) once on the "
+            "base install: running accounts are closed, overlays "
+            "unmounted, launches blocked until it finishes. Launch "
+            "offers this by itself when the game has been patched.")
+        self.act_clean = menu_maint.addAction(
+            "Unmount overlays (selected)…",
+            lambda: self.do_action("clean"))
+        self.act_clean.setToolTip(
+            "Kill the overlay wineserver and unmount the selected "
+            "accounts. Recovery for a crashed session.")
+
+        self.act_clear_halt = menu_maint.addAction(
+            "Clear base-behind halt", self.clear_halt)
+        self.act_clear_halt.setToolTip(
+            "Acknowledge the copy-up tripwire's halt without running "
+            "an Update. Safe: every writable launch is still bounded "
+            "by the tripwire. Use it when updating did not help.")
 
         menu_settings = menubar.addMenu("Settings")
         menu_settings.addAction("Settings…", lambda: self.show_settings_dialog())
@@ -429,27 +509,29 @@ class GW2Window(QMainWindow):
 
         col.addWidget(_section_label("Launch"))
         self.btn_run = _button(
-            "Launch selected",
-            "Launch the selected accounts (queued, up to the max-clients limit).",
+            "Launch selected", self._LAUNCH_TOOLTIP,
             "primary", lambda: self.do_action("run"))
         col.addWidget(self.btn_run)
-        self.btn_stop_queue = _button(
-            "Stop queue",
-            "Cancel pending queued launches. Running games are left alone.",
-            slot=self.stop_queue)
-        col.addWidget(self.btn_stop_queue)
+        # The plan ("1 will refresh login first; 1 not set up") sits
+        # under the button, wrapped: too long to fit inside it.
+        self.launch_hint = _label("", "hint")
+        self.launch_hint.setWordWrap(True)
+        self.launch_hint.setVisible(False)
+        col.addWidget(self.launch_hint)
         self.btn_configure = _button(
             "Configure (first login)",
             "Run one account on the base prefix to log in and save its Local.dat. "
             "Log in by hand in the game window, then close the game.",
             slot=lambda: self.do_action("config"))
         col.addWidget(self.btn_configure)
-        self.btn_normal = _button(
-            "Launch normally (no -shareArchive)",
-            "Run one account WITHOUT -shareArchive, so the client can patch its own files. "
-            "Use after an update, when a shared launch fails with 'Download failed!'.",
-            slot=lambda: self.do_action("normal"))
-        col.addWidget(self.btn_normal)
+        # Only shown while launches are pending: it is a control for
+        # an active queue, not a launch choice.
+        self.btn_stop_queue = _button(
+            "Stop queue",
+            "Cancel pending queued launches. Running games are left alone.",
+            "link", self.stop_queue)
+        self.btn_stop_queue.setVisible(False)
+        col.addWidget(self.btn_stop_queue)
 
         col.addSpacing(10)
         col.addWidget(_section_label("Windows"))
@@ -468,18 +550,6 @@ class GW2Window(QMainWindow):
             "Force quit", "Terminate the selected accounts' game clients immediately.",
             "danger", lambda: self.do_action("kill"))
         col.addWidget(self.btn_kill)
-
-        col.addSpacing(10)
-        col.addWidget(_section_label("Maintenance"))
-        self.btn_update = _button(
-            "Update game files", "Run the updater (-image) for the selected accounts.",
-            slot=lambda: self.do_action("update"))
-        col.addWidget(self.btn_update)
-        self.btn_clean = _button(
-            "Unmount overlays",
-            "Kill the overlay wineserver and unmount the selected accounts.",
-            slot=lambda: self.do_action("clean"))
-        col.addWidget(self.btn_clean)
 
         col.addStretch(1)
         return card
@@ -572,11 +642,50 @@ class GW2Window(QMainWindow):
     def update_selection_ui(self):
         names = self.get_selected_names()
         n = len(names)
-        self.btn_run.setText(
-            f"Launch {n} account{'s' if n != 1 else ''}" if n else "Launch selected")
-        for btn in (self.btn_run, self.btn_configure, self.btn_normal, self.btn_grid, self.btn_close,
-                    self.btn_kill, self.btn_update, self.btn_clean):
+        # The Launch label states the plan ("Launch 21 (3 will refresh
+        # login first)") from on-disk state only; nothing is written.
+        batch = None
+        if n:
+            try:
+                batch = prepare_launch_batch(
+                    self.launcher, names, record=False)
+            except Exception:
+                batch = None
+        if batch is not None:
+            self.btn_run.setText(batch.short_label())
+            hint = batch.hint()
+            self.launch_hint.setText(hint)
+            self.launch_hint.setVisible(bool(hint))
+            detail = batch.tooltip()
+            self.btn_run.setToolTip(
+                self._LAUNCH_TOOLTIP + ("\n\n" + detail if detail else ""))
+        else:
+            self.btn_run.setText(
+                f"Launch {n} account{'s' if n != 1 else ''}"
+                if n else "Launch selected")
+            self.launch_hint.setVisible(False)
+            self.btn_run.setToolTip(self._LAUNCH_TOOLTIP)
+        # Update is account-independent (one run on the base), so it
+        # does not need a selection. Launch stays enabled while an
+        # interrupted update is flagged or base state is corrupt: its
+        # plan then asks to run the update, which is the remedy.
+        # Configure is blocked in those states (it writes the base).
+        maintenance = is_maintenance_active()
+        marker = self.launcher.update_in_progress()
+        self.btn_run.setEnabled(n > 0 and not maintenance)
+        self.btn_configure.setEnabled(
+            n > 0 and not maintenance and not marker)
+        self.act_refresh_login.setEnabled(n > 0 and not maintenance)
+        self.act_clean.setEnabled(n > 0 and not maintenance)
+        self.act_update.setEnabled(not maintenance)
+        try:
+            halted = base_behind_present(self.launcher.runtime_dir)
+        except Exception:
+            halted = False
+        self.act_clear_halt.setEnabled(halted and not maintenance)
+        for btn in (self.btn_grid, self.btn_close, self.btn_kill):
             btn.setEnabled(n > 0)
+        self.btn_stop_queue.setVisible(queued_count() > 0)
 
         if n == 0:
             if self.tree.topLevelItemCount() == 0:
@@ -592,6 +701,34 @@ class GW2Window(QMainWindow):
                 text += (f" · {names[0]}: {placement['width']}x{placement['height']}"
                          f"+{placement['x']}+{placement['y']}")
         self.footer_label.setText(text)
+
+    def _log_startup_base_state(self):
+        """Startup fingerprint check + per-account launch plans.
+
+        External base changes (e.g. Lutris) bump the epoch here;
+        first run initializes base-state.json and logs clearly that
+        existing accounts plan as needs-refresh until one writable
+        refresh snapshots each.  Buttons do not change in step 4 —
+        this is truthful state for the event log and later UX."""
+        try:
+            check = self.launcher.check_base_fingerprint()
+        except Exception as e:
+            block = self.launcher.update_block_message()
+            log_event("Base state check failed at startup: "
+                      + (block or str(e)))
+            return
+        for line in format_fingerprint_check(
+                check, context="Startup check"):
+            log_event(line)
+        for name in self.launcher.list_accounts():
+            try:
+                plan = self.launcher.launch_plan(
+                    name, state=check.state)
+            except Exception as e:
+                log_event(f"Launch plan for {name}: unavailable "
+                          f"({e}).")
+                continue
+            log_event(plan.log_line(name))
 
     def refresh_list(self):
         accounts = self.launcher.list_accounts()
@@ -670,6 +807,8 @@ class GW2Window(QMainWindow):
             parts.append(f"<span style='color:{self.theme.amber.name()}'>"
                          f"{queued} queued</span>")
         self.summary_label.setText(" · ".join(parts))
+        self._consume_update_outcome()
+        self._check_base_behind()
         self.update_selection_ui()
         self.refresh_log_window()
 
@@ -816,57 +955,328 @@ class GW2Window(QMainWindow):
         if not n:
             log_event("Stop queue: nothing pending")
 
+    # ------------------------------------------------------------------
+    # Launch / update flow
+    # ------------------------------------------------------------------
+    def launch_names(self, names, force_refresh=False,
+                     user_request=True):
+        """The single Launch action. Each account's launch plan picks
+        its mode (read-only when current, a writable refresh when the
+        game was patched); the shared install is updated once, with
+        one confirm, if it needs it; the batch then resumes.
+
+        user_request is False for the automatic re-checks (resume
+        after an update, the tripwire poll). A deliberate click starts
+        a fresh request, so an Update is offered again even if the
+        last one did not help."""
+        names = list(names)
+        self._last_launch_request = (names, force_refresh)
+        if user_request:
+            self._update_done_at = None
+        batch = prepare_launch_batch(
+            self.launcher, names, force_refresh=force_refresh)
+        if batch.needs_update is not None:
+            if self._update_just_failed_to_help():
+                self._report_update_did_not_help(batch)
+                return
+            intro = ("The shared game install must be updated before "
+                     f"launching: {batch.needs_update}.")
+            recorded = self._recorded_halt_detail()
+            if recorded:
+                intro += f"\n\nRecorded reason: {recorded}"
+            self._begin_update(
+                resume=(names, force_refresh), intro=intro)
+            return
+        if batch.needs_reset:
+            listed = ", ".join(n for n, _ in batch.needs_reset)
+            if QMessageBox.question(
+                    self, "Leftover game files",
+                    "These accounts still hold their own copy of the "
+                    "game archive from a crashed session, which would "
+                    "shadow the shared install and waste disk:\n\n"
+                    f"{listed}\n\nRemove the leftovers and launch "
+                    "them?") == QMessageBox.Yes:
+                for name, _plan in batch.needs_reset:
+                    self.launcher.cleanup_account(name)
+                    log_event(f"Removed leftover overlay of {name}")
+                batch = prepare_launch_batch(
+                    self.launcher, names,
+                    force_refresh=force_refresh, record=False)
+            else:
+                log_event("Skipped (leftover overlay copy kept): "
+                          + listed)
+                batch.needs_reset = []
+        if batch.needs_reset:
+            QMessageBox.warning(
+                self, "Leftover game files",
+                "Could not remove the leftover overlay of: "
+                + ", ".join(n for n, _ in batch.needs_reset)
+                + ". Use Maintenance > Unmount overlays, then "
+                "launch again.")
+            batch.needs_reset = []
+        if batch.refresh or batch.read_only:
+            log_event(
+                f"Launch: {len(batch.refresh)} refresh first "
+                f"(writable, tripwired), {len(batch.read_only)} "
+                "read-only")
+            enqueue_batch(
+                batch, self.launcher.launch_delay,
+                self.launcher.max_clients,
+                self.launcher.runtime_dir,
+                self.launcher.login_gate_timeout_secs,
+                refresh_gate_timeout_secs=(
+                    self.launcher.refresh_login_gate_timeout_secs))
+        if batch.already_active:
+            log_event("Already running or queued: "
+                      + ", ".join(batch.already_active))
+        if batch.not_set_up:
+            QMessageBox.information(
+                self, "Not set up",
+                "These accounts have no saved login yet:\n\n"
+                + ", ".join(n for n, _ in batch.not_set_up)
+                + "\n\nSelect one and click Configure (first login), "
+                "then launch again.")
+        self.poll_status()
+
+    def _recorded_halt_detail(self):
+        try:
+            return read_base_behind_detail(self.launcher.runtime_dir)
+        except Exception:
+            return None
+
+    def _update_just_failed_to_help(self):
+        done = self._update_done_at
+        return (done is not None
+                and time.monotonic() - done < self._RETRIP_WINDOW_SECS)
+
+    def _report_update_did_not_help(self, batch):
+        """The halt came back right after a successful Update. Offering
+        the same Update again would loop; say what happened and how to
+        get unstuck instead."""
+        detail = self._recorded_halt_detail() or batch.needs_update
+        log_event("Base is still behind right after a successful "
+                  f"update: {detail}. Not offering the update again.")
+        QMessageBox.warning(
+            self, "Still behind after update",
+            "The game-file update finished, but launching straight "
+            "afterwards was stopped the same way again, so updating "
+            "again will not help. Nothing was launched.\n\n"
+            f"Recorded reason: {detail}\n\n"
+            "This usually means the game client writes to its game "
+            "files even on an up-to-date install (the stop is a "
+            "disk-safety limit, not a missing patch), or the updater "
+            "did not bring the install current. The Event log has the "
+            "\"Base behind\" line with the measurements.\n\n"
+            "To keep going: use Maintenance > Clear base-behind halt "
+            "and launch read-only accounts, or select an account and "
+            "use Configure, which refreshes its saved login directly "
+            "on the base install (no overlay copy).")
+
+    def clear_halt(self):
+        try:
+            cleared = clear_base_behind(self.launcher.runtime_dir)
+        except Exception as e:
+            QMessageBox.warning(
+                self, "Could not clear halt", str(e))
+            return
+        self._base_behind_prompted = False
+        log_event("Base-behind halt cleared by the user; "
+                  "launches are enabled again (each writable launch "
+                  "is still bounded by the copy-up tripwire)."
+                  if cleared else "No base-behind halt was set.")
+        self.update_selection_ui()
+
+    def _begin_update(self, resume=None, intro=None):
+        """Confirm and start the stop-the-world update. `resume` is a
+        (names, force_refresh) launch request continued after a
+        successful update, on the GUI thread via poll_status."""
+        if is_maintenance_active():
+            QMessageBox.warning(
+                self, "Update in progress",
+                "A game-file update is already running. "
+                "Launches are blocked until it finishes.")
+            return
+        snapshot = maintenance_account_snapshot(self.launcher)
+        lines = []
+        if intro:
+            lines.append(intro)
+        block = self.launcher.update_block_message()
+        if block is not None:
+            lines.append(block + " Re-running the update to "
+                         "success is the remedy.")
+        lines.append(
+            "Run the updater (-image) once on the base install?")
+        if snapshot["running"]:
+            lines.append(
+                "These running accounts will be closed: "
+                + ", ".join(snapshot["running"]) + ".")
+        else:
+            lines.append("No accounts are running.")
+        if snapshot["queued"]:
+            lines.append(
+                "Queued launches will be cancelled: "
+                + ", ".join(snapshot["queued"]) + ".")
+        if snapshot["mounted"]:
+            lines.append(
+                "Mounted overlays will be unmounted and "
+                "deleted: " + ", ".join(snapshot["mounted"]) + ".")
+        if snapshot["configuring"]:
+            lines.append(
+                "Configure is running for "
+                + ", ".join(snapshot["configuring"])
+                + "; the update will abort until it finishes.")
+        lines.append(
+            "Launches are blocked until the update finishes. "
+            "If it fails or is interrupted, launches stay "
+            "blocked until a successful update.")
+        if resume:
+            lines.append(
+                f"When it finishes, {len(resume[0])} selected "
+                "account(s) will be launched automatically.")
+        if QMessageBox.question(
+                self, "Confirm update",
+                "\n\n".join(lines)) != QMessageBox.Yes:
+            log_event("Update declined; nothing was launched.")
+            return
+        # Claim maintenance synchronously, before the thread
+        # starts, so a launch clicked in between is refused
+        # rather than queued into the maintenance window.
+        if not begin_maintenance():
+            QMessageBox.warning(
+                self, "Update in progress",
+                "A game-file update is already running.")
+            return
+        log_event("Update started (stop-the-world, single "
+                  "-image run).")
+        # Not a daemon thread: quitting mid-update must not
+        # abandon the marker/lock lifecycle. If the process is
+        # killed anyway, the marker blocks launches until a
+        # successful update — by design.
+        try:
+            threading.Thread(
+                target=self._update_thread_main,
+                args=(resume,)).start()
+        except Exception as e:
+            end_maintenance()
+            log_event(f"Update could not start: {e}")
+            QMessageBox.warning(
+                self, "Update could not start", str(e))
+            return
+        self.update_selection_ui()
+
+    def _update_thread_main(self, resume):
+        ok = False
+        try:
+            ok = update_worker(self.launcher, maintenance_begun=True)
+        finally:
+            # Handed to the GUI thread: poll_status consumes it.
+            self._update_outcome = (ok, resume)
+
+    def _consume_update_outcome(self):
+        outcome = self._update_outcome
+        if outcome is None:
+            return
+        self._update_outcome = None
+        ok, resume = outcome
+        if not ok:
+            QMessageBox.warning(
+                self, "Update did not finish",
+                "The game-file update did not complete; see the "
+                "Event log. Launches stay blocked until an update "
+                "succeeds (Maintenance > Update game files).")
+            return
+        self._update_done_at = time.monotonic()
+        if resume:
+            names, force_refresh = resume
+            log_event(f"Resuming launch of {len(names)} account(s) "
+                      "after the update.")
+            self.launch_names(names, force_refresh=force_refresh,
+                              user_request=False)
+
+    def _check_base_behind(self):
+        """A refresh client was stopped by the copy-up tripwire: the
+        base archive is stale. Offer the one-time Update (and resume
+        the batch) once per halt, instead of leaving the user with a
+        silently empty queue."""
+        try:
+            behind = self.launcher.base_behind()
+        except Exception:
+            return
+        if not behind:
+            self._base_behind_prompted = False
+            return
+        if (self._base_behind_prompted or is_maintenance_active()
+                or self._update_outcome is not None):
+            return
+        self._base_behind_prompted = True
+        request = self._last_launch_request
+        if request is None:
+            # Tripped outside this window's launches: the next Launch
+            # click offers the update.
+            return
+        names, force_refresh = request
+        self.launch_names(names, force_refresh=force_refresh,
+                          user_request=False)
+
     def do_action(self, action):
         names = self.get_selected_names()
-        if not names: return
+
+        if action == "update":
+            # Account-independent: selection does not drive the
+            # update count (one -image run patches the shared base
+            # for every account), so no selection is required.
+            self._begin_update()
+            return
+
+        if not names:
+            return
+
+        if action in ("run", "refresh", "config"):
+            if is_maintenance_active():
+                QMessageBox.warning(
+                    self, "Update in progress",
+                    "A game-file update is running; launches and "
+                    "Configure are blocked until it finishes.")
+                log_event(f"{action} refused: update maintenance "
+                          "in progress")
+                return
+        if action == "config":
+            # Configure writes the base, so it cannot proceed past an
+            # interrupted update. Launch handles that state itself by
+            # offering the update.
+            block = self.launcher.update_block_message()
+            if block is not None:
+                QMessageBox.warning(
+                    self, "Update didn't finish", block)
+                log_event(f"{action} refused: {block}")
+                return
 
         if action == "run":
-            # The delay comes from config.sh (GW2_LAUNCH_DELAY),
-            # clamped >= 0 in GW2Launcher; there is no per-batch
-            # override anymore. The runtime dir goes too: the worker
-            # needs it for the readiness gate (it waits for each
-            # supervisor's login-status file before starting the
-            # next launch).
-            enqueue_launches(names, self.launcher.launch_delay,
-                             self.launcher.max_clients,
-                             self.launcher.runtime_dir,
-                             self.launcher.login_gate_timeout_secs)
+            self.launch_names(names)
+
+        elif action == "refresh":
+            self.launch_names(names, force_refresh=True)
 
         elif action == "config":
             if len(names) > 1:
                 QMessageBox.warning(self, "Warning", "Select only one account to configure.")
                 return
             name = names[0]
-            if QMessageBox.question(self, "Confirm", f"Run {name} in exclusive config mode?") == QMessageBox.Yes:
+            active = self.launcher.running_or_mounted_accounts()
+            if active:
+                QMessageBox.warning(
+                    self, "Accounts running",
+                    "Configure runs writable on the base install, "
+                    "so no account may be running or mounted. "
+                    "Close/unmount these first: "
+                    + ", ".join(active) + ".")
+                log_event(f"Configure refused for {name}: accounts "
+                          f"running/mounted: {', '.join(active)}")
+                return
+            if QMessageBox.question(self, "Confirm", f"Configure {name} on the base install? Log in manually, then close the game; the saved login is written back to the account.") == QMessageBox.Yes:
                 log_event(f"Configure started for {name}")
                 mark_configuring(name)
                 threading.Thread(target=self.run_blocking, args=(name, self.launcher.flags)).start()
-
-        elif action == "normal":
-            # Single-account, like Configure: a writable launch must
-            # never share the archive with another writable client.
-            # The queue refuses a second normal launch while one is
-            # queued or running (logged to the event log).
-            if len(names) > 1:
-                QMessageBox.warning(self, "Warning", "Select only one account to launch normally.")
-                return
-            name = names[0]
-            if QMessageBox.question(self, "Confirm", f"Run {name} without -shareArchive (writable, so it can patch its own files)?") == QMessageBox.Yes:
-                log_event(f"Normal launch started for {name}")
-                enqueue_launches([name], self.launcher.launch_delay,
-                                 self.launcher.max_clients,
-                                 self.launcher.runtime_dir,
-                                 self.launcher.login_gate_timeout_secs,
-                                 normal=True)
-
-        elif action == "update":
-            if QMessageBox.question(self, "Confirm", f"Run updater (-image) for {len(names)} accounts?") != QMessageBox.Yes:
-                return
-
-            log_event(f"Update started for {len(names)} account(s): {', '.join(names)}")
-            # Not a daemon thread: quitting mid-update must not
-            # abandon the exclusive-run restore (same as Configure).
-            threading.Thread(target=update_batch_worker, args=(self.launcher, names)).start()
 
         elif action == "close":
             for name in names:
@@ -907,7 +1317,7 @@ class GW2Window(QMainWindow):
     def run_blocking(self, name, args):
         mark_configuring(name)
         try:
-            self.launcher.run_exclusive(name, args)
+            self.launcher.run_configure(name, args)
             log_event(f"Configure finished for {name}")
         except Exception as e:
             log_event(f"Configure failed for {name}: {e}")

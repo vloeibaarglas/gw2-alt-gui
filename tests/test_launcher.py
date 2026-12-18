@@ -237,7 +237,7 @@ def test_close_account_validated_pid_windowquits_and_keeps_pid_file(
             proc.wait(timeout=5)
 
 
-# --- S6: _restore_exclusive_files --------------------------------------
+# --- Configure restore helpers --------------------------------------
 
 def _exclusive_files(tmp_path):
     d = tmp_path / "excl"
@@ -257,10 +257,10 @@ def _exclusive_files(tmp_path):
     return paths
 
 
-def test_restore_exclusive_files_happy_path(tmp_path):
+def test_restore_configure_files_happy_path(tmp_path):
     launcher = _launcher(tmp_path)
     p = _exclusive_files(tmp_path)
-    launcher._restore_exclusive_files(
+    launcher._restore_configure_files(
         p["local_dat"], p["dat_bak"], p["account_dat"],
         p["gfx_xml"], p["gfx_bak"], p["account_gfx"])
     # Fresh files saved into the account files; backups moved back.
@@ -272,7 +272,7 @@ def test_restore_exclusive_files_happy_path(tmp_path):
     assert not p["gfx_bak"].exists()
 
 
-def test_restore_exclusive_files_save_failure_leaves_fresh_and_backup(
+def test_restore_configure_files_save_failure_leaves_fresh_and_backup(
         tmp_path, monkeypatch):
     launcher = _launcher(tmp_path)
     p = _exclusive_files(tmp_path)
@@ -285,7 +285,7 @@ def test_restore_exclusive_files_save_failure_leaves_fresh_and_backup(
     # monkeypatch). Raising on every call: neither save succeeds, so
     # neither backup may be restored over the fresh file.
     monkeypatch.setattr(launcher_mod.shutil, "move", boom)
-    launcher._restore_exclusive_files(
+    launcher._restore_configure_files(
         p["local_dat"], p["dat_bak"], p["account_dat"],
         p["gfx_xml"], p["gfx_bak"], p["account_gfx"])
     assert p["local_dat"].read_text() == "fresh-dat"
@@ -296,7 +296,7 @@ def test_restore_exclusive_files_save_failure_leaves_fresh_and_backup(
     assert not p["account_gfx"].exists()
 
 
-# --- S6b: -image runs preserve the account login -----------------------
+# --- single -image run preserves account + base logins -----------------------
 
 def _exclusive_run_setup(tmp_path, monkeypatch):
     """Launcher on a tmp base prefix with a configured account, plus
@@ -368,7 +368,7 @@ def test_update_image_rewrite_preserves_account_login(tmp_path, monkeypatch):
     # over the account's good .dat, wiping the saved login.
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
-    launcher.run_exclusive("acct", ["-image"])
+    launcher.run_update_image_locked()
     _assert_account_preserved_and_base_restored(p)
 
 
@@ -378,7 +378,7 @@ def test_update_image_delete_preserves_account_login(tmp_path, monkeypatch):
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher_mod, "run_cmd",
                         _fake_game(p, "delete", exit_codes=(1, 0)))
-    launcher.run_exclusive("acct", ["-image"])
+    launcher.run_update_image_locked()
     _assert_account_preserved_and_base_restored(p)
 
 
@@ -387,7 +387,7 @@ def test_configure_run_still_saves_fresh_login(tmp_path, monkeypatch):
     # game is still saved back over the account files.
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "login"))
-    launcher.run_exclusive("acct", [])
+    launcher.run_configure("acct", [])
     assert p["account_dat"].read_text() == "fresh-login"
     assert p["account_gfx"].read_text() == "fresh-gfx"
     assert p["local_dat"].read_text() == "base-dat"
@@ -396,17 +396,33 @@ def test_configure_run_still_saves_fresh_login(tmp_path, monkeypatch):
     assert not p["gfx_bak"].exists()
 
 
-def test_update_image_syncs_preserved_login_to_overlay(tmp_path, monkeypatch):
-    # The post-run "Sync to runtime" copy must carry the preserved
-    # account files into the overlay, not the scrubbed staged ones.
+def test_update_image_never_stages_or_syncs_account_files(
+        tmp_path, monkeypatch):
+    # The single account-independent -image run stages nothing and
+    # syncs nothing: account backup, rotation, and sidecar are
+    # byte-identical afterwards, an existing overlay copy is not
+    # overwritten from the backup, and the base main login is
+    # restored exactly.
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     overlay_appdata = (launcher.runtime_dir / "acct/drive_c/users/testuser"
                        / "AppData/Roaming/Guild Wars 2")
     overlay_appdata.mkdir(parents=True)
+    (overlay_appdata / "Local.dat").write_text("overlay-login")
+    (launcher.data_dir / "acct.dat.bak").write_text("previous-login")
+    (launcher.data_dir / "acct.xml.bak").write_text("previous-gfx")
+    sidecar = launcher.data_dir / "acct.dat.snapshot.json"
+    sidecar.write_text('{"sha256": "x"}')
+    before = {path: path.read_bytes() for path in (
+        p["account_dat"], p["account_gfx"],
+        launcher.data_dir / "acct.dat.bak",
+        launcher.data_dir / "acct.xml.bak", sidecar)}
     monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
-    launcher.run_exclusive("acct", ["-image"])
-    assert (overlay_appdata / "Local.dat").read_text() == "saved-login"
-    assert (overlay_appdata / launcher.gfx_file).read_text() == "saved-gfx"
+    launcher.run_update_image_locked()
+    for path, content in before.items():
+        assert path.read_bytes() == content
+    assert (overlay_appdata / "Local.dat").read_text() == "overlay-login"
+    assert p["local_dat"].read_text() == "base-dat"
+    assert p["gfx_xml"].read_text() == "base-gfx"
 
 
 # --- S6c: update drops shadowed game files ----------------------------
@@ -435,9 +451,11 @@ def _upper_game_dir(launcher, name):
 def test_drop_shadowed_game_files_removes_game_files_keeps_account_state(
         tmp_path):
     # An in-overlay patch copies the game files up into the upper
-    # dir, where they shadow the base prefix forever — a later base
-    # -image update is then invisible to that account. The drop
-    # removes the game files and leaves the account state alone.
+    # dir, where they shadow the base prefix for that upper's life
+    # (one session, longer for crash residue) — a later base
+    # -image update is invisible to that account until the shadow
+    # is dropped. The drop removes the game files and leaves the
+    # account state alone.
     launcher = _launcher(tmp_path)
     game_dir, appdata = _upper_game_dir(launcher, "acct")
     removed = launcher.drop_shadowed_game_files("acct")
@@ -469,7 +487,7 @@ def test_drop_shadowed_game_files_skips_mounted_account(
     assert (game_dir / "bin" / "old.dll").exists()
 
 
-# --- S6d: a failed -image run surfaces instead of passing silently ---
+# --- a failed -image run surfaces instead of passing silently ---
 
 def test_update_image_double_failure_raises(tmp_path, monkeypatch):
     # Both -image runs exit nonzero: the run raises (after the
@@ -480,7 +498,7 @@ def test_update_image_double_failure_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher_mod, "run_cmd",
                         _fake_game(p, "rewrite", exit_codes=(1, 1)))
     with pytest.raises(Exception, match="failed with exit code 1"):
-        launcher.run_exclusive("acct", ["-image"])
+        launcher.run_update_image_locked()
     _assert_account_preserved_and_base_restored(p)
 
 
@@ -491,11 +509,11 @@ def test_configure_double_failure_does_not_raise(tmp_path, monkeypatch):
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher_mod, "run_cmd",
                         _fake_game(p, "login", exit_codes=(1, 1)))
-    launcher.run_exclusive("acct", [])
+    launcher.run_configure("acct", [])
     assert p["account_dat"].read_text() == "fresh-login"
 
 
-# --- S6e: update runs write their own log file ------------------------
+# --- update writes its own log file ------------------------
 
 def test_update_writes_own_log_file(tmp_path, monkeypatch):
     # The supervisor truncates <name>.log on every launch, so an
@@ -503,17 +521,19 @@ def test_update_writes_own_log_file(tmp_path, monkeypatch):
     # launch — -image runs write <name>.update.log instead.
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
-    launcher.run_exclusive("acct", ["-image"])
-    assert (launcher.runtime_dir / "acct.update.log").exists()
+    launcher.run_update_image_locked()
+    # One account-independent run, one clearly named log.
+    assert (launcher.runtime_dir / "update.log").exists()
+    assert not (launcher.runtime_dir / "acct.update.log").exists()
     assert not (launcher.runtime_dir / "acct.log").exists()
 
 
 def test_configure_writes_normal_log_file(tmp_path, monkeypatch):
     launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "login"))
-    launcher.run_exclusive("acct", [])
+    launcher.run_configure("acct", [])
     assert (launcher.runtime_dir / "acct.log").exists()
-    assert not (launcher.runtime_dir / "acct.update.log").exists()
+    assert not (launcher.runtime_dir / "update.log").exists()
 
 
 # --- N3: get_game_exe ---------------------------------------------------
@@ -598,14 +618,17 @@ def _stub_mount(monkeypatch):
 
 def _prep_setup_account(launcher):
     """Prerequisites setup_account needs before the mount: a template
-    upper dir in the data dir and the template GFX file. (Without a
-    template upper dir, an upper-as-file would hit upper.mkdir() and
-    fail instead of the unlink path; without the template GFX file,
-    setup_account raises after the mount.)"""
+    upper dir in the data dir, the template GFX file, and a
+    configured account backup (the identity guard refuses a launch
+    with no verified saved login). (Without a template upper dir,
+    an upper-as-file would hit upper.mkdir() and fail instead of
+    the unlink path; without the template GFX file, setup_account
+    raises after the mount.)"""
     template_upper = launcher.data_dir / "upper"
     template_upper.mkdir(parents=True, exist_ok=True)
     (template_upper / "seed.txt").write_text("seed")
     (launcher.data_dir / launcher.gfx_file).write_text("<gfx/>")
+    (launcher.data_dir / "acct.dat").write_text("saved-login")
 
 
 def test_setup_account_upper_as_file_replaced_by_dir(tmp_path, monkeypatch):
@@ -743,3 +766,548 @@ def test_2fa_delay_range_clamped():
         _config(GW2_2FA_DISMISS_DELAY_SECS=0)).two_fa_dismiss_delay_secs == 0
     assert GW2Launcher(
         _config(GW2_2FA_DISMISS_DELAY_SECS=-1)).two_fa_dismiss_delay_secs == 3
+
+
+# --- identity guard + upper-direct seeding (snapshot step 1) ----------
+#
+# Uppers are deleted at every supervisor exit, so the account backup
+# is the truth: setup seeds the overlay from the verified backup,
+# checking the upper dir directly (through the mount, the base
+# install's main login shows through the lower layer), and refuses
+# to launch an account with no verified saved login at all.
+
+import hashlib
+import json
+
+
+def _upper_conf(launcher, name="acct"):
+    return (launcher.runtime_dir / f"upper-{name}"
+            / "drive_c/users/testuser/AppData/Roaming/Guild Wars 2")
+
+
+def _identity_setup(tmp_path, monkeypatch, backup="saved-login"):
+    """Launcher + stubbed mount + template GFX, username pinned.
+    `backup=None` leaves the account unconfigured (no .dat)."""
+    launcher = _launcher(tmp_path)
+    monkeypatch.setattr(launcher_mod, "current_username",
+                        lambda: "testuser")
+    (launcher.data_dir / launcher.gfx_file).write_text("<template-gfx/>")
+    if backup is not None:
+        (launcher.data_dir / "acct.dat").write_text(backup)
+    calls = _stub_mount(monkeypatch)
+    return launcher, calls
+
+
+def test_setup_account_seeds_backup_into_fresh_upper(tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    (launcher.data_dir / "acct.xml").write_text("<account-gfx/>")
+    launcher.setup_account("acct")
+    upper_conf = _upper_conf(launcher)
+    assert (upper_conf / "Local.dat").read_text() == "saved-login"
+    # The account's own GFX wins over the template.
+    assert (upper_conf / launcher.gfx_file).read_text() == "<account-gfx/>"
+
+
+def test_setup_account_template_local_dat_never_becomes_identity(
+        tmp_path, monkeypatch):
+    # A template upper carrying someone's Local.dat (and GFX) must
+    # not become this account's identity: the verified backup wins.
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    template_conf = (launcher.data_dir / "upper"
+                     / "drive_c/users/testuser/AppData/Roaming"
+                     / "Guild Wars 2")
+    template_conf.mkdir(parents=True)
+    (template_conf / "Local.dat").write_text("template-login")
+    (template_conf / launcher.gfx_file).write_text("<template-upper-gfx/>")
+    launcher.setup_account("acct")
+    upper_conf = _upper_conf(launcher)
+    assert (upper_conf / "Local.dat").read_text() == "saved-login"
+    assert (upper_conf / launcher.gfx_file).read_text() == "<template-gfx/>"
+
+
+def test_setup_account_missing_backup_refused_before_mount(
+        tmp_path, monkeypatch):
+    # No saved login: launching would present the base install's
+    # main login through the lower layer. Refuse, before mounting.
+    launcher, calls = _identity_setup(tmp_path, monkeypatch, backup=None)
+    with pytest.raises(launcher_mod.IdentityRefusalError,
+                       match="no saved login"):
+        launcher.setup_account("acct")
+    assert calls == []  # fuse-overlayfs never invoked
+    assert not (launcher.runtime_dir / "acct").exists()
+
+
+def test_setup_account_empty_backup_refused(tmp_path, monkeypatch):
+    # A 0-byte .dat is the unconfigured marker, not a saved login.
+    launcher, calls = _identity_setup(tmp_path, monkeypatch, backup="")
+    with pytest.raises(launcher_mod.IdentityRefusalError,
+                       match="no saved login"):
+        launcher.setup_account("acct")
+    assert calls == []
+
+
+def test_setup_account_hash_mismatch_refused(tmp_path, monkeypatch):
+    # The backup changed outside the launcher (sidecar hash no
+    # longer matches): fail closed instead of launching an
+    # unverified identity.
+    launcher, calls = _identity_setup(tmp_path, monkeypatch)
+    sidecar = launcher.data_dir / "acct.dat.snapshot.json"
+    sidecar.write_text(json.dumps({
+        "sha256": hashlib.sha256(b"someone-else").hexdigest(),
+        "previous_sha256": None, "epoch": 0}))
+    with pytest.raises(launcher_mod.IdentityRefusalError,
+                       match="does not match its snapshot hash"):
+        launcher.setup_account("acct")
+    assert calls == []
+
+
+def test_setup_account_previous_hash_still_verifies(tmp_path, monkeypatch):
+    # Crash mid-snapshot: the sidecar names the new hash, the backup
+    # on disk is still the previous one. Either slot verifies.
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    sidecar = launcher.data_dir / "acct.dat.snapshot.json"
+    sidecar.write_text(json.dumps({
+        "sha256": hashlib.sha256(b"patched-login").hexdigest(),
+        "previous_sha256": hashlib.sha256(b"saved-login").hexdigest(),
+        "epoch": 0}))
+    launcher.setup_account("acct")  # does not raise
+    assert (_upper_conf(launcher) / "Local.dat").read_text() == "saved-login"
+
+
+def test_setup_account_already_mounted_seeds_through_mount(
+        tmp_path, monkeypatch):
+    # Crash residue: the overlay is still mounted and its upper
+    # holds a stale Local.dat. Seeding overwrites it through the
+    # mount (here a plain dir standing in for the mountpoint).
+    launcher, calls = _identity_setup(tmp_path, monkeypatch)
+    upper_conf = _upper_conf(launcher)
+    upper_conf.mkdir(parents=True)
+    (upper_conf / "Local.dat").write_text("stale-residue-login")
+    mount_conf = (launcher.runtime_dir / "acct"
+                  / "drive_c/users/testuser/AppData/Roaming"
+                  / "Guild Wars 2")
+    mount_conf.mkdir(parents=True)
+    launcher.setup_account("acct")
+    assert calls == []  # already mounted: no second mount
+    assert (mount_conf / "Local.dat").read_text() == "saved-login"
+
+
+# --- atomic snapshot mechanics -----------------------------------------
+
+def _snapshot_setup(tmp_path, monkeypatch):
+    """Configured account + an upper holding patched identity files,
+    as a writable launch leaves them at teardown."""
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    (launcher.data_dir / "acct.xml").write_text("<old-gfx/>")
+    upper_conf = _upper_conf(launcher)
+    upper_conf.mkdir(parents=True)
+    (upper_conf / "Local.dat").write_text("patched-login")
+    (upper_conf / launcher.gfx_file).write_text("<new-gfx/>")
+    return launcher
+
+
+def test_snapshot_writes_backup_rotation_and_sidecar(tmp_path, monkeypatch):
+    launcher = _snapshot_setup(tmp_path, monkeypatch)
+    result = launcher.snapshot_account_state("acct")
+    assert result == {"dat_bytes": len("patched-login"),
+                      "gfx_bytes": len("<new-gfx/>"),
+                      "epoch": 1, "epoch_stamped": True,
+                      "fingerprint_bumped": False}
+    assert (launcher.data_dir / "acct.dat").read_text() == "patched-login"
+    # Two-slot rotation: the previous backup survives as .bak.
+    assert (launcher.data_dir / "acct.dat.bak").read_text() == "saved-login"
+    assert (launcher.data_dir / "acct.xml").read_text() == "<new-gfx/>"
+    assert (launcher.data_dir / "acct.xml.bak").read_text() == "<old-gfx/>"
+    sidecar = json.loads(
+        (launcher.data_dir / "acct.dat.snapshot.json").read_text())
+    assert sidecar["sha256"] == hashlib.sha256(
+        b"patched-login").hexdigest()
+    assert sidecar["previous_sha256"] == hashlib.sha256(
+        b"saved-login").hexdigest()
+    # Step 4: snapshot stamps the current base epoch (first-run
+    # state initializes at epoch 1 above the legacy stamp).
+    assert sidecar["epoch"] == 1
+    # And the snapshotted backup verifies for the next launch.
+    assert launcher.verify_account_backup("acct") == (
+        launcher.data_dir / "acct.dat")
+
+
+def test_snapshot_missing_upper_local_dat_keeps_backup(
+        tmp_path, monkeypatch):
+    # Never overwrite a good saved login with nothing.
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    with pytest.raises(Exception, match="missing or empty"):
+        launcher.snapshot_account_state("acct")
+    assert (launcher.data_dir / "acct.dat").read_text() == "saved-login"
+    assert not (launcher.data_dir / "acct.dat.bak").exists()
+
+
+def test_snapshot_without_upper_gfx_still_snapshots_dat(
+        tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    upper_conf = _upper_conf(launcher)
+    upper_conf.mkdir(parents=True)
+    (upper_conf / "Local.dat").write_text("patched-login")
+    result = launcher.snapshot_account_state("acct")
+    assert result["dat_bytes"] == len("patched-login")
+    assert result["gfx_bytes"] is None
+    assert (launcher.data_dir / "acct.dat").read_text() == "patched-login"
+
+
+# --- upper-growth telemetry ---------------------------------------------
+
+def test_upper_game_telemetry_measures_game_dir(tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    game_dir = (launcher.runtime_dir / "upper-acct"
+                / "drive_c/Program Files/Guild Wars 2")
+    (game_dir / "bin64").mkdir(parents=True)
+    (game_dir / "Gw2.dat").write_bytes(b"x" * 1000)
+    (game_dir / "Gw2-64.exe").write_bytes(b"y" * 100)
+    (game_dir / "bin64" / "a.dll").write_bytes(b"z" * 10)
+    telemetry = launcher.upper_game_telemetry("acct")
+    assert telemetry["game_dir_present"] is True
+    assert telemetry["game_dir_bytes"] == 1110
+    assert telemetry["gw2_dat_present"] is True
+    assert telemetry["gw2_dat_bytes"] == 1000
+    # Allocated blocks are recorded alongside apparent size (the
+    # reflink question): present, non-negative, block-rounded.
+    assert telemetry["game_dir_allocated_bytes"] >= 0
+    assert telemetry["game_dir_allocated_bytes"] % 512 == 0
+    assert telemetry["gw2_dat_allocated_bytes"] % 512 == 0
+
+
+def test_upper_game_telemetry_absent_dir_is_zero(tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    assert launcher.upper_game_telemetry("acct") == {
+        "game_dir_present": False, "game_dir_bytes": 0,
+        "game_dir_allocated_bytes": 0,
+        "gw2_dat_present": False, "gw2_dat_bytes": 0,
+        "gw2_dat_allocated_bytes": 0}
+
+
+# --- Configure rotation + sidecar refresh -------------------------------
+
+def test_configure_rotates_previous_login_and_refreshes_sidecar(
+        tmp_path, monkeypatch):
+    # Configure saves a fresh login over the backup: the previous
+    # login rotates to .bak (not overwritten outright), and the
+    # sidecar is refreshed so the next launch's identity check
+    # accepts the login Configure just set up.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "login"))
+    launcher.run_configure("acct", [])
+    assert p["account_dat"].read_text() == "fresh-login"
+    assert (launcher.data_dir / "acct.dat.bak").read_text() == "saved-login"
+    assert (launcher.data_dir / "acct.xml.bak").read_text() == "saved-gfx"
+    sidecar = json.loads(
+        (launcher.data_dir / "acct.dat.snapshot.json").read_text())
+    assert sidecar["sha256"] == hashlib.sha256(
+        b"fresh-login").hexdigest()
+    assert sidecar["previous_sha256"] == hashlib.sha256(
+        b"saved-login").hexdigest()
+    assert sidecar["epoch"] == 1
+    assert launcher.verify_account_backup("acct") == p["account_dat"]
+
+
+def test_update_leaves_sidecar_untouched(tmp_path, monkeypatch):
+    # An -image run preserves the account files, so the sidecar
+    # describing them stays valid and unwritten.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    sidecar = launcher.data_dir / "acct.dat.snapshot.json"
+    sidecar.write_text(json.dumps({
+        "sha256": hashlib.sha256(b"saved-login").hexdigest(),
+        "previous_sha256": None, "epoch": 0}))
+    before = sidecar.read_text()
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
+    launcher.run_update_image_locked()
+    assert sidecar.read_text() == before
+    assert launcher.verify_account_backup("acct") == p["account_dat"]
+
+
+# --- rename/delete carry the snapshot files -----------------------------
+
+def test_rename_and_delete_carry_snapshot_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_mod, "SETTINGS_FILE",
+                        tmp_path / "settings.json")
+    launcher = _launcher(tmp_path)
+    for suffix in (".dat", ".xml", ".dat.bak", ".xml.bak",
+                   ".dat.snapshot.json"):
+        (launcher.data_dir / f"old{suffix}").write_text("x")
+    launcher.rename_account("old", "new")
+    for suffix in (".dat", ".xml", ".dat.bak", ".xml.bak",
+                   ".dat.snapshot.json"):
+        assert (launcher.data_dir / f"new{suffix}").exists()
+        assert not (launcher.data_dir / f"old{suffix}").exists()
+    launcher.delete_account("new")
+    for suffix in (".dat", ".xml", ".dat.bak", ".xml.bak",
+                   ".dat.snapshot.json"):
+        assert not (launcher.data_dir / f"new{suffix}").exists()
+
+
+# --- step 2: marker, maintenance refusal, base preservation -----------
+
+def test_configure_blocked_by_update_marker(tmp_path, monkeypatch):
+    # Interrupted update: Configure is refused (base may be
+    # partial; remedy is Update) and the game never runs.
+    from gw2_alt_gui.safety import (
+        UpdateInProgressError, write_update_marker)
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    write_update_marker(launcher.runtime_dir)
+    calls = []
+    monkeypatch.setattr(
+        launcher_mod, "run_cmd",
+        lambda *a, **k: calls.append((a, k)))
+    with pytest.raises(UpdateInProgressError,
+                       match="Update didn't finish"):
+        launcher.run_configure("acct", [])
+    assert calls == []
+    assert p["account_dat"].read_text() == "saved-login"
+    assert p["local_dat"].read_text() == "base-dat"
+
+
+def test_configure_refusal_names_running_and_mounted(
+        tmp_path, monkeypatch):
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    (launcher.data_dir / "other.dat").write_text("other-login")
+    (launcher.runtime_dir / "other.pid").write_text(str(os.getpid()))
+    (launcher.data_dir / "mounted.dat").write_text("mounted-login")
+    (launcher.runtime_dir / "mounted").mkdir()
+    monkeypatch.setattr(
+        launcher_mod, "is_mounted",
+        lambda path: str(path).endswith("/mounted"))
+    calls = []
+    monkeypatch.setattr(
+        launcher_mod, "run_cmd",
+        lambda *a, **k: calls.append((a, k)))
+    with pytest.raises(Exception, match="mounted, other"):
+        launcher.run_configure("acct", [])
+    assert calls == []
+
+
+def test_configure_strips_image_flag(tmp_path, monkeypatch):
+    # Explicit Configure method, not "-image in args": a stray
+    # -image in GW2_FLAGS is stripped, never flips the run into an
+    # updater run whose scrubbed output gets saved as the login.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    fake = _fake_game(p, "login")
+    commands = []
+
+    def recording(cmd, **kwargs):
+        commands.append(cmd)
+        return fake(cmd, **kwargs)
+
+    monkeypatch.setattr(launcher_mod, "run_cmd", recording)
+    launcher.run_configure("acct", ["-image", "-foo"])
+    assert commands and "-image" not in commands[0]
+    assert "-foo" in commands[0]
+    assert p["account_dat"].read_text() == "fresh-login"
+
+
+def test_update_image_base_files_absent_stay_absent(
+        tmp_path, monkeypatch):
+    # No main login on the base: whatever -image creates at the
+    # base Local.dat/GFX paths is discarded, not left behind as a
+    # credential-less "main login" for overlays to present.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    p["local_dat"].unlink()
+    p["gfx_xml"].unlink()
+    monkeypatch.setattr(launcher_mod, "run_cmd", _fake_game(p, "rewrite"))
+    launcher.run_update_image_locked()
+    assert not p["local_dat"].exists()
+    assert not p["gfx_xml"].exists()
+    assert not p["dat_bak"].exists()
+    assert not p["gfx_bak"].exists()
+    assert p["account_dat"].read_text() == "saved-login"
+
+
+def test_running_mounted_and_overlay_scans(tmp_path, monkeypatch):
+    launcher = _launcher(tmp_path)
+    (launcher.data_dir / "acct.dat").write_text("login")
+    (launcher.data_dir / "other.dat").write_text("login")
+    (launcher.runtime_dir / "acct.pid").write_text(str(os.getpid()))
+    (launcher.runtime_dir / "other.pid").write_text("999999")
+    (launcher.runtime_dir / "other").mkdir()
+    (launcher.runtime_dir / "upper-gone").mkdir()
+    (launcher.runtime_dir / "work-gone").mkdir()
+    monkeypatch.setattr(
+        launcher_mod, "is_mounted",
+        lambda path: str(path).endswith("/other"))
+    assert launcher.running_accounts() == ["acct"]
+    assert launcher.mounted_accounts() == ["other"]
+    assert launcher.running_or_mounted_accounts() == ["acct", "other"]
+    # Overlay residue is found even without an account file.
+    assert "gone" in launcher.overlay_account_names()
+    # A stray plain directory is not overlay residue.
+    (launcher.runtime_dir / "logs").mkdir()
+    assert "logs" not in launcher.overlay_account_names()
+
+
+def test_cleanup_all_overlays_reports_failures(tmp_path, monkeypatch):
+    launcher = _launcher(tmp_path)
+    for name in ("acct", "other"):
+        (launcher.runtime_dir / name).mkdir()
+        (launcher.runtime_dir / f"upper-{name}").mkdir()
+    cleaned = []
+
+    def fake_cleanup(name):
+        cleaned.append(name)
+        if name == "other":
+            raise Exception("could not unmount")
+
+    monkeypatch.setattr(launcher, "cleanup_account", fake_cleanup)
+    failures = launcher.cleanup_all_overlays()
+    assert cleaned == ["acct", "other"]
+    assert failures == [("other", "could not unmount")]
+
+
+# --- step 4: epoch stamps, first-run migration, launch plan ----------
+
+def test_refresh_gate_timeout_from_config():
+    assert GW2Launcher(_config()).refresh_login_gate_timeout_secs == 600
+    assert GW2Launcher(_config(
+        GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS=900)
+    ).refresh_login_gate_timeout_secs == 900
+    assert GW2Launcher(_config(
+        GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS="bogus")
+    ).refresh_login_gate_timeout_secs == 600
+    assert GW2Launcher(_config(
+        GW2_REFRESH_LOGIN_GATE_TIMEOUT_SECS=0)
+    ).refresh_login_gate_timeout_secs == 600
+
+
+def test_first_run_unknown_stamp_needs_refresh_then_snapshot_ready(
+        tmp_path, monkeypatch):
+    # Existing account, no sidecar: unknown stamp plans as
+    # needs-refresh at first-run epoch 1.  One writable snapshot
+    # stamps epoch 1 and the next plan is ready.
+    launcher = _snapshot_setup(tmp_path, monkeypatch)
+    check = launcher.check_base_fingerprint()
+    assert check.created is True
+    assert check.state.epoch == 1
+    plan = launcher.launch_plan("acct", state=check.state)
+    assert plan.state == "needs-refresh"
+    assert plan.mode == "writable-tripwired"
+    assert "stamp is unknown" in plan.why
+    result = launcher.snapshot_account_state("acct", epoch=1)
+    assert result["epoch_stamped"] is True
+    assert launcher.account_epoch_stamp("acct") == 1
+    plan = launcher.launch_plan("acct")
+    assert plan.state == "ready"
+    assert plan.mode == "read-only"
+
+
+def test_legacy_epoch_zero_stamp_needs_refresh(tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    sidecar = launcher.data_dir / "acct.dat.snapshot.json"
+    sidecar.write_text(json.dumps({
+        "sha256": hashlib.sha256(b"saved-login").hexdigest(),
+        "previous_sha256": None, "epoch": 0}))
+    assert launcher.account_epoch_stamp("acct") is None
+    plan = launcher.launch_plan("acct")
+    assert plan.state == "needs-refresh"
+    assert plan.epoch == 1
+
+
+def test_seeding_inherits_backup_stamp(tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    sidecar = launcher.data_dir / "acct.dat.snapshot.json"
+    sidecar.write_text(json.dumps({
+        "sha256": hashlib.sha256(b"saved-login").hexdigest(),
+        "previous_sha256": None, "epoch": 4}))
+    before = sidecar.read_text()
+    seeded = launcher.setup_account("acct")
+    assert seeded == 4
+    assert launcher._seeded_epoch_stamps["acct"] == 4
+    # Seeding itself never advances the stamp.
+    assert sidecar.read_text() == before
+
+
+def test_snapshot_stamps_launch_epoch_not_external_bump(
+        tmp_path, monkeypatch):
+    # Base changes externally during the writable session: the
+    # teardown fingerprint check bumps the epoch, but the snapshot
+    # stamps the launch epoch it refreshed against, so the next
+    # plan refreshes again instead of falsely reading ready.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    game_dir = launcher.base_game_dir()
+    (game_dir / "Gw2.dat").write_bytes(b"x" * 10)
+    check = launcher.check_base_fingerprint()
+    assert check.state.epoch == 1
+    upper_conf = _upper_conf(launcher)
+    upper_conf.mkdir(parents=True)
+    (upper_conf / "Local.dat").write_text("patched-login")
+    (game_dir / "Gw2.dat").write_bytes(b"x" * 11)
+    result = launcher.snapshot_account_state("acct", epoch=1)
+    assert result["fingerprint_bumped"] is True
+    assert result["epoch"] == 1
+    assert launcher.load_base_state().epoch == 2
+    plan = launcher.launch_plan("acct")
+    assert plan.state == "needs-refresh"
+    assert plan.stamp == 1
+    assert plan.epoch == 2
+
+
+def test_configure_patching_base_bumps_and_stamps_current(
+        tmp_path, monkeypatch):
+    # Configure may patch the base: fingerprint check after
+    # save-back bumps the epoch and stamps the configured account
+    # current; another account stamped at the old epoch is behind.
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    game_dir = launcher.base_game_dir()
+    (game_dir / "Gw2.dat").write_bytes(b"x" * 10)
+    assert launcher.check_base_fingerprint().state.epoch == 1
+    (launcher.data_dir / "other.dat").write_text("other-login")
+    (launcher.data_dir / "other.dat.snapshot.json").write_text(
+        json.dumps({
+            "sha256": hashlib.sha256(b"other-login").hexdigest(),
+            "previous_sha256": None, "epoch": 1}))
+    fake_login = _fake_game(p, "login")
+
+    def _patching_login(cmd, **kwargs):
+        (game_dir / "Gw2.dat").write_bytes(b"x" * 11)
+        return fake_login(cmd, **kwargs)
+
+    monkeypatch.setattr(launcher_mod, "run_cmd", _patching_login)
+    launcher.run_configure("acct", [])
+    assert launcher.load_base_state().epoch == 2
+    assert launcher.account_epoch_stamp("acct") == 2
+    assert launcher.launch_plan("acct").state == "ready"
+    other_plan = launcher.launch_plan("other")
+    assert other_plan.state == "needs-refresh"
+    assert other_plan.stamp == 1
+    assert other_plan.epoch == 2
+
+
+def test_launcher_launch_plan_disk_states(tmp_path, monkeypatch):
+    launcher, _calls = _identity_setup(tmp_path, monkeypatch)
+    # Not set up: 0-byte backup.
+    (launcher.data_dir / "new.dat").write_text("")
+    assert launcher.launch_plan("new").state == "not-set-up"
+    # Holds own game copy: Gw2.dat in the upper.
+    game_dir = (launcher.runtime_dir / "upper-acct"
+                / "drive_c/Program Files/Guild Wars 2")
+    game_dir.mkdir(parents=True)
+    (game_dir / "Gw2.dat").write_bytes(b"x")
+    plan = launcher.launch_plan("acct")
+    assert plan.state == "holds-own-game-copy"
+    assert "[Reset]" in plan.action
+    # Blocked: interrupted-update flag beats holds-copy.
+    from gw2_alt_gui.safety import write_update_marker
+    write_update_marker(launcher.runtime_dir)
+    plan = launcher.launch_plan("acct")
+    assert plan.state == "blocked"
+    assert plan.mode == "refuse"
+
+
+def test_corrupt_base_state_blocks_configure_and_plan(
+        tmp_path, monkeypatch):
+    launcher, p = _exclusive_run_setup(tmp_path, monkeypatch)
+    (launcher.runtime_dir / "base-state.json").write_text("corrupt!")
+    assert launcher.update_in_progress() is True
+    assert "Base state is corrupt" in launcher.update_block_message()
+    plan = launcher.launch_plan("acct")
+    assert plan.state == "blocked"
+    assert "corrupt" in plan.why
+    with pytest.raises(launcher_mod.UpdateInProgressError,
+                       match="Base state is corrupt"):
+        launcher.run_configure("acct", [])

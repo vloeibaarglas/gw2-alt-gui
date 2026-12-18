@@ -9,9 +9,10 @@ import signal
 import subprocess
 import time
 
+from . import base_state as _base_state
 from .config import load_settings
 from .constants import DEBUG
-from .launcher import GW2Launcher
+from .launcher import GW2Launcher, IdentityRefusalError
 from .login_click import (
     AUTOPLAY_WAIT_SECS,
     FINAL_WAIT_SECS,
@@ -32,7 +33,24 @@ from .placement import (
     window_geometry,
 )
 from .proc import check_output_cmd, popen_cmd, run_cmd
-from .safety import validate_account_name
+from .safety import (
+    BaseBehindError,
+    BaseLock,
+    BaseLockUnavailable,
+    UpdateInProgressError,
+    base_behind_message,
+    base_behind_present,
+    update_in_progress_message,
+    update_marker_present,
+    validate_account_name,
+    write_base_behind,
+)
+from .tripwire import (
+    TRIPWIRE_POLL_SECS,
+    CopyUpTripwire,
+    InsufficientDiskError,
+    check_writable_free_space,
+)
 from .trace import TraceWriter
 from .tracking import record_last_launched
 
@@ -183,7 +201,11 @@ def supervisor_main(name, config_data, normal_launch=False):
     the launch to use after an update, when a shared launch fails
     with "Download failed!". Normal launches are single-account by
     construction: the queue refuses to start a second one while one
-    is queued or running.
+    is queued or running (kept until the copy-up tripwire is
+    live-proven). A writable launch is tripwired (tripwire.py):
+    archive growth in the overlay kills the client, classifies the
+    base as behind, and halts later writable launches until a
+    successful Update.
     """
     validate_account_name(name)
     launcher = GW2Launcher(config_data)
@@ -194,14 +216,81 @@ def supervisor_main(name, config_data, normal_launch=False):
     # exists — is safe.
     tracer = TraceWriter(launcher.runtime_dir / f"{name}.trace.jsonl")
     pid_file = launcher.runtime_dir / f"{name}.pid"
+    log_file = launcher.runtime_dir / f"{name}.log"
     proc = None
     cleaned_up = False
+    # The login outcome write_status recorded (first write wins,
+    # like the status file itself). Cleanup reads it for the
+    # snapshot condition: only a launch whose login resolved
+    # `launched` may snapshot its Local.dat back to the backup.
+    login_outcome = None
+    # Whether a game process was ever started, and the exit code
+    # its final wait() returned. Tracked separately from `proc`:
+    # the retry loop nulls `proc` after a nonzero exit, so cleanup
+    # cannot read the final state off it.
+    game_started = False
+    final_game_rc = None
+    # Shared base-install lock, held for the supervisor's whole
+    # life once acquired (see safety.BaseLock). None until then;
+    # a refusal before acquisition must not run overlay cleanup —
+    # this supervisor never mounted anything, and cleanup_account
+    # would delete residue that stop-the-world maintenance owns.
+    base_lock = None
+    refused_before_setup = False
+    # Copy-up tripwire (writable launches only; see tripwire.py).
+    # Created after setup with its baseline measurement; trip_info
+    # records the classification once it fires, and cleanup reads
+    # it to force the snapshot skip — a terminated client whose
+    # wait() happens to return 0 must never snapshot a mid-patch
+    # Local.dat.
+    tripwire = None
+    trip_info = None
+    # Base epoch/stamp captured at launch start.  A writable
+    # snapshot stamps the epoch the refresh actually ran against,
+    # not a later epoch created by an external base change during
+    # the session.  last_classification rides the .err file.
+    launch_epoch = None
+    launch_stamp = None
+    launch_plan = None
+    last_classification = None
+
+    def append_log(message):
+        """Supervisor message: print to the terminal AND append to
+        the per-account log file. The Wine log is truncated once
+        per attempt, so launch-time callers must only log after the
+        game process has started; teardown/refusal lines append
+        after the last truncation and survive. Never raises: a
+        failed append must not take down the supervisor."""
+        print(message)
+        try:
+            with open(log_file, "a") as f:
+                f.write(message + "\n")
+        except Exception:
+            pass
 
     def cleanup():
         nonlocal cleaned_up
         if cleaned_up:
             return
         cleaned_up = True
+        if refused_before_setup:
+            # Refused before any setup: nothing was mounted by this
+            # supervisor, so there is no overlay to clean.  Release
+            # the shared base lock if the refusal happened after
+            # acquiring it (corrupt state found by the fingerprint
+            # check).
+            if base_lock is not None:
+                base_lock.release()
+            return
+        # Clean teardown, precisely: the game process exited ON ITS
+        # OWN with code 0 (its final wait() returned 0) before
+        # cleanup ran. Anything else — still running (cleanup
+        # terminates it below), killed by the user (signal exit
+        # code), crashed (nonzero exit), never started — is not
+        # clean, and no snapshot is taken: the overlay Local.dat
+        # may be torn or credential-less, and snapshotting it could
+        # clobber the good saved login.
+        game_exited_clean = final_game_rc == 0
         # Terminate the game process if it is still alive.
         try:
             if proc is not None and proc.poll() is None:
@@ -220,6 +309,13 @@ def supervisor_main(name, config_data, normal_launch=False):
             run_cmd(["wineserver", "-k"], env=env, check=False)
         except Exception:
             pass
+        if game_started:
+            # Snapshot + telemetry, after wineserver -k (nothing
+            # writes the upper now) and before cleanup_account
+            # deletes it. Each is guarded: neither may break cleanup
+            # or delay the upper's deletion past its own attempt.
+            _snapshot_at_teardown(game_exited_clean)
+            _telemetry_at_teardown()
         try:
             launcher.cleanup_account(name)
         except Exception as e:
@@ -229,6 +325,97 @@ def supervisor_main(name, config_data, normal_launch=False):
                 pid_file.unlink()
         except Exception:
             pass
+        # Release the shared base lock last: maintenance may only
+        # take the exclusive lock once the overlay is unmounted
+        # and deleted, never while cleanup is still touching it.
+        if base_lock is not None:
+            base_lock.release()
+
+    def _snapshot_at_teardown(game_exited_clean):
+        """Snapshot the overlay identity files back to the account
+        backup — only when ALL of: writable launch (a read-only
+        client's Local.dat is never saved back), login resolved
+        `launched` (a launch that never logged in may hold a
+        credential-less Local.dat), and clean teardown (see
+        cleanup). Every skip is traced with its reason; a failure
+        is logged distinctly and never breaks cleanup."""
+        if trip_info is not None:
+            reason = "copy-up tripwire (base behind)"
+        elif not normal_launch:
+            reason = "read-only launch"
+        elif login_outcome != "launched":
+            reason = f"login outcome {login_outcome!r}"
+        elif not game_exited_clean:
+            reason = ("game did not exit cleanly on its own "
+                      f"(exit code {final_game_rc!r})")
+        else:
+            reason = None
+        if reason is not None:
+            tracer.emit("snapshot", taken=False, reason=reason)
+            return
+        try:
+            try:
+                result = launcher.snapshot_account_state(
+                    name, epoch=launch_epoch)
+            except TypeError:
+                # Test doubles / older launcher shape.
+                result = launcher.snapshot_account_state(name)
+        except Exception as e:
+            append_log(f"Snapshot failed for {name}: {e} "
+                       "(the previous saved login is kept).")
+            tracer.emit("snapshot", taken=False, reason=f"failed: {e}")
+            return
+        if result.get("gfx_error"):
+            gfx_note = (" (GFX settings were NOT saved: "
+                        f"{result['gfx_error']}; the previous settings "
+                        "backup is kept)")
+        elif result["gfx_bytes"] is not None:
+            gfx_note = f" and GFX settings ({result['gfx_bytes']} bytes)"
+        else:
+            gfx_note = " (no GFX settings in overlay to snapshot)"
+        epoch_note = ""
+        if result.get("epoch_stamped"):
+            epoch_note = (f" Saved-login stamp is now epoch "
+                          f"{result.get('epoch')}.")
+        elif "epoch_stamped" in result:
+            epoch_note = (" Saved-login stamp was not advanced; "
+                          "the next plan will refresh again.")
+        append_log(f"Snapshot saved for {name}: Local.dat "
+                   f"({result['dat_bytes']} bytes){gfx_note} "
+                   f"backed up.{epoch_note}")
+        trace_fields = {"dat_bytes": result["dat_bytes"],
+                        "gfx_bytes": result["gfx_bytes"]}
+        if "epoch" in result:
+            trace_fields["epoch"] = result.get("epoch")
+            trace_fields["epoch_stamped"] = result.get(
+                "epoch_stamped")
+        tracer.emit("snapshot", taken=True, **trace_fields)
+
+    def _telemetry_at_teardown():
+        """Record the upper's game-file subtree size before it is
+        deleted: the running answer to whether writable launches
+        write the archive (copy-up). Never raises."""
+        try:
+            telemetry = launcher.upper_game_telemetry(name)
+        except Exception:
+            return
+        if telemetry["gw2_dat_present"]:
+            dat_note = (f"Gw2.dat present in upper "
+                        f"({telemetry['gw2_dat_bytes']} bytes)")
+        else:
+            dat_note = "Gw2.dat absent from upper"
+        peak_note = ""
+        if tripwire is not None:
+            # Peak evidence from polling: a clean writable launch
+            # still records how large the upper game subtree got.
+            for key, value in tripwire.peak.items():
+                telemetry[f"peak_{key}"] = value
+            peak_note = (f" Peak archive bytes during launch: "
+                         f"{tripwire.peak['archive_bytes']}.")
+        append_log(f"Upper telemetry for {name}: game dir "
+                   f"{telemetry['game_dir_bytes']} bytes in upper, "
+                   f"{dat_note}.{peak_note}")
+        tracer.emit("upper_telemetry", **telemetry)
 
     def _shutdown(signum, frame):
         raise _SupervisorShutdown(f"supervisor received signal {signum}")
@@ -252,10 +439,37 @@ def supervisor_main(name, config_data, normal_launch=False):
     _status_written = False
 
     def write_status(outcome, reason=None):
-        nonlocal _status_written
+        nonlocal _status_written, login_outcome, last_classification
         if _status_written:
             return
         _status_written = True
+        login_outcome = outcome
+        # Failure classification (step 4): the status reason and a
+        # mirrored log line name the likely cause and the user's
+        # options ([Update] / [Refresh login]).  Nothing
+        # auto-escalates — a network/2FA failure must not cause a
+        # second login by itself.  The original reason is kept in
+        # the log line; the status reason leads with the
+        # classification so the queue/GUI log shows the remedy
+        # within the status file's reason cap.
+        if outcome in ("failed", "window-never-found", "exited",
+                       "disabled", "base-behind", "gave-up"):
+            classification = _base_state.classify_failure(
+                outcome, writable=normal_launch,
+                stamp=launch_stamp, epoch=launch_epoch,
+                tripwire=trip_info is not None)
+            last_classification = classification
+            if outcome != "base-behind":
+                detail = f" ({reason})" if reason else ""
+                append_log(
+                    f"Login classification for {name}: "
+                    f"{classification.message}.{detail}")
+            tracer.emit("classification",
+                        classification=classification.classification,
+                        message=classification.message,
+                        action=classification.action,
+                        auto_escalate=False)
+            reason = classification.message
         write_login_status(launcher.runtime_dir, name, outcome, reason)
         # The status file write IS the gate release: the queue
         # reads the file to start the next account.
@@ -265,9 +479,135 @@ def supervisor_main(name, config_data, normal_launch=False):
     clear_login_status(launcher.runtime_dir, name)
 
     try:
+        # Fail closed before setup: corrupt base state, an
+        # interrupted update, or maintenance holding the exclusive
+        # lock means the base may be partial or is being changed
+        # under any overlay we would mount.  Flags are checked
+        # first so their message wins; the shared lock then closes
+        # the race with maintenance starting after the check (the
+        # flag is written under the exclusive lock).  The
+        # fingerprint check runs only after the shared lock is
+        # held, so it cannot record a transient mid-Configure
+        # fingerprint; it captures epoch/stamp for classification
+        # and snapshot stamping.  Test doubles without the launcher
+        # methods fall back to the flag files and unknown
+        # stamp/epoch.
+        base_state = None
+        corrupt_detail = _base_state.base_state_corrupt_detail(
+            launcher.runtime_dir)
+        if corrupt_detail is not None:
+            refused_before_setup = True
+            raise UpdateInProgressError(
+                _base_state.corrupt_base_state_message(
+                    corrupt_detail))
+        if update_marker_present(launcher.runtime_dir):
+            refused_before_setup = True
+            block = None
+            block_message = getattr(
+                launcher, "update_block_message", None)
+            if block_message is not None:
+                block = block_message()
+            raise UpdateInProgressError(
+                block or update_in_progress_message())
+        if normal_launch and base_behind_present(
+                launcher.runtime_dir):
+            # A previous writable launch tripped the copy-up
+            # tripwire: the base is behind, and another writable
+            # launch would patch the archive in its overlay again.
+            # Refuse until a successful Update clears the state.
+            # Read-only launches are unaffected (they cannot grow
+            # the archive; login may fail, which classifies itself).
+            refused_before_setup = True
+            raise BaseBehindError(base_behind_message())
+        if normal_launch:
+            # Free-space floor backstop (see tripwire.py): refuse
+            # to start a writable launch into a nearly-full disk.
+            try:
+                check_writable_free_space(launcher.runtime_dir)
+            except InsufficientDiskError:
+                refused_before_setup = True
+                raise
+        try:
+            base_lock = BaseLock(launcher.runtime_dir, mode="shared",
+                                 operation="supervisor", account=name)
+            base_lock.acquire()
+        except BaseLockUnavailable:
+            refused_before_setup = True
+            raise
+        check_base = getattr(launcher, "check_base_fingerprint",
+                             None)
+        if check_base is not None:
+            try:
+                check = check_base()
+            except _base_state.CorruptBaseStateError as e:
+                refused_before_setup = True
+                raise UpdateInProgressError(
+                    _base_state.corrupt_base_state_message(str(e)))
+            base_state = check.state
+            launch_epoch = base_state.epoch
+            for line in _base_state.format_fingerprint_check(
+                    check, context=f"Supervisor check for {name}"):
+                print(line)
+                tracer.emit("base_state", message=line,
+                            epoch=launch_epoch,
+                            bumped=check.bumped)
+            # Maintenance cannot start while the shared lock is
+            # held, but a flag written before the lock race closed
+            # must still refuse.
+            if base_state.update_in_progress:
+                refused_before_setup = True
+                raise UpdateInProgressError(
+                    update_in_progress_message())
+            if normal_launch and base_state.base_behind:
+                refused_before_setup = True
+                raise BaseBehindError(base_behind_message())
+        stamp_of = getattr(launcher, "account_epoch_stamp", None)
+        if stamp_of is not None:
+            try:
+                launch_stamp = stamp_of(name)
+            except Exception:
+                launch_stamp = None
         launcher.check_reqs()
         launcher.setup_dirs()
-        launcher.setup_account(name)
+        seeded_stamp = launcher.setup_account(name)
+        if seeded_stamp is not None:
+            # Seeding inherits the backup stamp.
+            launch_stamp = seeded_stamp
+        if normal_launch:
+            # Baseline before the game starts: growth is measured
+            # against this, so template-upper/crash-residue game
+            # files do not false-trip. A pre-existing upper
+            # Gw2.dat is the "holds own game copy" state —
+            # classified in the log/trace after the first popen
+            # (the log is truncated per attempt), never silently
+            # deleted; growth beyond the baseline still trips.
+            tripwire = CopyUpTripwire(
+                launcher.runtime_dir / f"upper-{name}",
+                launcher.runtime_dir / f"work-{name}")
+            tracer.emit("tripwire", phase="baseline",
+                        **tripwire.baseline)
+        # Launch plan from post-setup disk state (upper archive
+        # presence now includes template/crash residue).  Logged
+        # after the first popen, when the per-account log survives;
+        # step 4 does not change the selected launch mode.
+        plan_of = getattr(launcher, "launch_plan", None)
+        if plan_of is not None:
+            try:
+                launch_plan = plan_of(name, state=base_state)
+            except TypeError:
+                try:
+                    launch_plan = plan_of(name)
+                except Exception:
+                    launch_plan = None
+            except Exception:
+                launch_plan = None
+            if launch_plan is not None:
+                tracer.emit("launch_plan", state=launch_plan.state,
+                            mode=launch_plan.mode,
+                            why=launch_plan.why,
+                            action=launch_plan.action,
+                            stamp=launch_plan.stamp,
+                            epoch=launch_plan.epoch)
 
         env = launcher.game_env(launcher.runtime_dir / name)
 
@@ -284,20 +624,80 @@ def supervisor_main(name, config_data, normal_launch=False):
         if launcher.memory_limit_cmd:
             cmd = launcher.memory_limit_cmd + ["--"] + cmd
 
-        log_file = launcher.runtime_dir / f"{name}.log"
-
         def sup_log(message):
-            """Supervisor message: print to the terminal AND append to
-            the per-account log file. The Wine log is truncated once
-            per attempt below, so callers must only log after the game
-            process has started. Never raises: a failed append must
-            not take down the supervisor."""
-            print(message)
+            # Launch-time supervisor lines go through append_log;
+            # callers must only log after the game process has
+            # started (the log is truncated per attempt).
+            append_log(message)
+
+        def handle_trip(info):
+            """Copy-up tripwire fired: classify base-behind, halt
+            later writable launches, and kill this client through
+            the normal teardown (cleanup unmounts and deletes the
+            upper, partial copy included). The snapshot is forced
+            off via trip_info even if the terminated game's wait()
+            returns 0. One classification line — the Update prompt
+            — mirrored to the GUI event log by its prefix."""
+            nonlocal trip_info, final_game_rc
+            trip_info = info
             try:
-                with open(log_file, "a") as f:
-                    f.write(message + "\n")
+                write_base_behind(launcher.runtime_dir, name,
+                                  info["reason"])
+            except Exception as e:
+                append_log(
+                    f"Base behind for {name}: could not record "
+                    f"the halt state ({e}); writable launches "
+                    "may not stay halted.")
+            append_log(
+                f"Base behind for {name}: {info['reason']}. "
+                "The writable launch was stopped to bound disk "
+                "use. Run Update game files and let it succeed, "
+                "then launch again; writable launches are halted "
+                "until then.")
+            tracer.emit("tripwire", phase="tripped", **info)
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        final_game_rc = proc.wait(timeout=10)
+                    except Exception:
+                        proc.kill()
+                        try:
+                            final_game_rc = proc.wait(timeout=10)
+                        except Exception:
+                            pass
             except Exception:
                 pass
+
+        def check_tripwire():
+            """Poll the tripwire once (writable launches only).
+            True when it tripped and the client was stopped."""
+            if tripwire is None or trip_info is not None:
+                return False
+            info = tripwire.check()
+            if info is None:
+                return False
+            handle_trip(info)
+            return True
+
+        def sleep_sliced(seconds):
+            """Sleep, polling the tripwire every
+            TRIPWIRE_POLL_SECS on a writable launch so archive
+            growth is caught within one poll interval even while
+            the hunt loop idles. Read-only launches sleep whole:
+            they never poll. Returns True when the tripwire
+            tripped during the sleep."""
+            if tripwire is None:
+                time.sleep(seconds)
+                return False
+            remaining = seconds
+            while remaining > 0:
+                step = min(TRIPWIRE_POLL_SECS, remaining)
+                time.sleep(step)
+                remaining -= step
+                if check_tripwire():
+                    return True
+            return False
 
         saw_any_window = False
         auto_click_ok, _ = auto_click_config(launcher)
@@ -316,9 +716,21 @@ def supervisor_main(name, config_data, normal_launch=False):
             with open(log_file, "a" if attempt else "w") as log:
                 # Start Wine
                 if DEBUG: print(f"DEBUG: Executing {cmd} with WINEPREFIX={env.get('WINEPREFIX', '')}")
-                proc = popen_cmd(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
+                # pass_fds: the game child inherits the shared
+                # base-lock fd, so an orphaned game (supervisor
+                # dead, game alive) keeps blocking Update. Best
+                # effort through the umu/Proton tree — see
+                # safety.BaseLock.
+                proc = popen_cmd(cmd, env=env, stdout=log, stderr=log,
+                                 start_new_session=True,
+                                 pass_fds=(base_lock.fd,))
+                game_started = True
 
             tracer.emit("launch", pid=proc.pid, normal=normal_launch)
+            if attempt == 0 and launch_plan is not None:
+                selected = "writable" if normal_launch else "read-only"
+                sup_log(launch_plan.log_line(name)
+                        + f" Selected mode: {selected}.")
             if attempt == 0 and normal_launch:
                 # Logged after the first popen: the log file was just
                 # truncated for this attempt, so a line written
@@ -326,6 +738,16 @@ def supervisor_main(name, config_data, normal_launch=False):
                 # GUI event log shows for the launch mode.
                 sup_log(f"Normal launch for {name} (no -shareArchive — "
                         "writable, the client can patch its own files).")
+                if tripwire is not None and \
+                        tripwire.baseline_archive_present:
+                    sup_log(
+                        f"Base behind check for {name}: the overlay "
+                        "already holds its own Gw2.dat copy "
+                        f"({tripwire.baseline['archive_bytes']} bytes, "
+                        "template or crash residue). It is kept, not "
+                        "deleted; growth beyond it trips the copy-up "
+                        "tripwire. Update game files or Clean "
+                        "account clears it.")
 
             # Always write the pid file once the game process exists, even
             # if its window never appears.
@@ -387,10 +809,17 @@ def supervisor_main(name, config_data, normal_launch=False):
                                 f"+{settings_geom['x']}"
                                 f"+{settings_geom['y']}).")
             while True:
+                if trip_info is not None:
+                    # Tripwire already stopped the client; never
+                    # hunt/click again even if it ignores SIGTERM
+                    # (cleanup escalates to kill).
+                    break
                 if proc.poll() is not None:
                     break
+                if check_tripwire():
+                    break
                 if work_done:
-                    time.sleep(sleep_secs)
+                    sleep_sliced(sleep_secs)
                     continue
 
                 game_pid = None
@@ -552,7 +981,20 @@ def supervisor_main(name, config_data, normal_launch=False):
                 except Exception:
                     pass
 
-                time.sleep(sleep_secs)
+                sleep_sliced(sleep_secs)
+
+            if trip_info is not None:
+                # Tripwire stopped the client: classify in the
+                # login status (exactly-once — if login already
+                # resolved `launched`, that record stands and the
+                # classification rides the log/trace/halt state),
+                # and never retry into the same patch.
+                write_status(
+                    "base-behind",
+                    f"base behind: {trip_info['reason']}; "
+                    "run Update game files")
+                last_rc = 1
+                break
 
             # The game exited before the login phase resolved: release
             # the queue gate (the queue also watches for the exit, so
@@ -574,6 +1016,7 @@ def supervisor_main(name, config_data, normal_launch=False):
 
             # Wait for Wine to finish
             rc = proc.wait()
+            final_game_rc = rc
             if rc == 0:
                 last_rc = 0
                 break
@@ -603,13 +1046,43 @@ def supervisor_main(name, config_data, normal_launch=False):
 
         if last_rc != 0:
             with open(launcher.runtime_dir / f"{name}.err", "w") as f:
-                f.write(f"Game exited with code {last_rc} on both "
-                        "launch attempts.\n")
+                if trip_info is not None:
+                    f.write(f"{base_behind_message()} "
+                            f"({trip_info['reason']})\n")
+                elif last_classification is not None:
+                    f.write(f"Game exited with code {last_rc} on "
+                            "both launch attempts. Classification: "
+                            f"{last_classification.message}.\n")
+                else:
+                    f.write(f"Game exited with code {last_rc} on "
+                            "both launch attempts.\n")
             return last_rc
     except _SupervisorShutdown as e:
         print(f"Supervisor for {name} shutting down: {e}")
         write_status("exited", "supervisor shut down")
         return 0
+    except (IdentityRefusalError, BaseLockUnavailable,
+            UpdateInProgressError, BaseBehindError,
+            InsufficientDiskError) as e:
+        # Refused before the game started: no verified saved login,
+        # maintenance holding the base lock, an interrupted
+        # update flag, or corrupt base state. The "Launch refused"
+        # line is mirrored into
+        # the GUI event log (supervisor_log prefixes), and the
+        # status reason carries the same message to the queue's
+        # log — the user sees why and what to do without opening
+        # files. cleanup() is a no-op for flag/lock refusals
+        # (nothing was mounted); for an identity refusal it removes
+        # the residue setup left, as before.
+        try:
+            cleanup()
+        except Exception:
+            pass
+        append_log(f"Launch refused for {name}: {e}")
+        write_status("error", str(e))
+        with open(launcher.runtime_dir / f"{name}.err", "w") as f:
+            f.write(str(e))
+        return 1
     except Exception as e:
         # A setup failure after a successful mount must unmount before
         # writing .err, so cleanup runs first.
