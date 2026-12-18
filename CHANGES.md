@@ -21,6 +21,11 @@ were likewise squashed into one commit; their step sections
 below keep their original headings (hashes now historical) and
 prose, under the squashed commit's own (unreleased) section.
 
+Later the same day every commit subject was rewritten with a
+conventional prefix (`feat:`/`fix:`/`docs:`/`refactor:`/`test:`/
+`chore:`), changing all hashes again; the section headings
+below were updated to the rewritten hashes.
+
 ## (unreleased) — One Launch button (step 5), patch-safe by construction
 
 The sidebar's Launch section is now just **Launch** and **Configure
@@ -243,7 +248,7 @@ the archive. Rename/delete carry the rotation and sidecar files.
 362 tests pass (22 new); the key seeding-refusal and
 snapshot-condition tests fail with the source changes stashed.
 
-## afdb5e4 — Normal launch (no -shareArchive), shadowed-file drop, surfaced update failures (2026-12-10)
+## fde2260 — Normal launch (no -shareArchive), shadowed-file drop, surfaced update failures (2026-12-10)
 
 Launching from the launcher failed with the client's "Download
 failed! Please check your internet connection." after the LOG IN
@@ -294,7 +299,7 @@ raising while a Configure run does not; the separate update log
 file. The key tests were verified real by stashing the `src/`
 change and watching them fail.
 
-## cd4dc15 — Update (-image) runs preserve the saved login (2026-12-09)
+## 9518b0d — Update (-image) runs preserve the saved login (2026-12-09)
 
 "Update game files" wiped the account's saved login: the `-image`
 updater never logs in, so on exit it leaves a credential-less
@@ -314,7 +319,7 @@ tests simulate the updater rewriting and deleting the staged files
 files and the base prefix come out intact, the overlay sync
 carries the preserved login, and a Configure run still saves.
 
-## 749a72e — Mouse-deferral auto-click: trace log, LOG IN retry, failed-window parking (2026-12-04)
+## ffa8131 — Mouse-deferral auto-click: trace log, LOG IN retry, failed-window parking (2026-12-04)
 
 The 2026-12-04 live run (13 accounts, 3 launched) showed two
 failure modes the straight-line sequence could not see: a failed
@@ -364,7 +369,7 @@ human log is unchanged otherwise. Known residual: motion
 detection cannot see a user who moves the mouse and stops exactly
 between samples — the post-click pointer check is the backstop.
 
-## d5a1e97 — Click without activating: straight-line auto-click sequence (2026-12-03)
+## edd3f1f — Click without activating: straight-line auto-click sequence (2026-12-03)
 
 The auto-click is now a straight-line sequence, run by a
 `LoginSequence` stepped by the supervisor's hunt loop — no
@@ -422,7 +427,7 @@ and GUI log tailing. `clicked` / `gave-up` remain in
 `login_status.py` as legacy outcomes only — a stale file holding
 one still parses; nothing writes them anymore.
 
-## da1a27e — Click events in the GUI log, configurable timings, and the 2FA dismiss (2026-12-03)
+## 86d820c — Click events in the GUI log, configurable timings, and the 2FA dismiss (2026-12-03)
 
 Three things, one branch. (1) Clicking is now visible in the GUI
 Event log: the status poll tails each running account's
@@ -461,7 +466,7 @@ fires ~5 s after the screen appears — and the verified LOG IN
 click IS that screen appearing — so waiting the full 5 s would
 miss it (range 0-5 s).
 
-## 34e406a — Readiness-gated launch queue (Gw2Launcher's mechanism, ported) (2026-12-03)
+## 4df995c — Readiness-gated launch queue (Gw2Launcher's mechanism, ported) (2026-12-03)
 
 Launches are now strictly sequential on login readiness, not just
 slot availability. The queue worker waits for the previously started
@@ -488,7 +493,7 @@ account's overlay prefix). No credential handling was added — the
 click is still the only automation, and the geometric click itself
 is unchanged. 257 tests pass (215 + 42 new), ruff clean.
 
-## 64e751c — Audit cleanup: anchor window search, apply Wine env options, fix supervisor/queue/grid edge cases, docs + polish (2026-12-01)
+## cf8c4a3 — Audit cleanup: anchor window search, apply Wine env options, fix supervisor/queue/grid edge cases, docs + polish (2026-12-01)
 
 Three parallel read-only audits (correctness/bugs/security; code-vs-docs
 consistency; polish/self-containedness), reconciled into one pass.
@@ -527,7 +532,7 @@ comments; `.DS_Store` is ignored; and a minimal CI workflow
 `images/grid_layout.png` (4.6 MB) was left alone — no png optimizer in
 the sandbox. 215 tests pass (127 + 88 new), ruff clean.
 
-## af59381 — Configurable LOG IN retry interval, slim README, standalone framing (2026-12-01)
+## d0f286d — Configurable LOG IN retry interval, slim README, standalone framing (2026-12-01)
 
 Three things, one branch (all three touch the README).
 
@@ -570,7 +575,7 @@ fallbacks), LoginClickState (default 10, custom 5 respected, invalid
 falls back), launcher attribute (default / custom / bogus / zero /
 negative).
 
-## 7bf99c7 — Check the stacking order before clicking LOG IN (2026-12-01)
+## 1a5a8d4 — Check the stacking order before clicking LOG IN (2026-12-01)
 
 The geometric click had one hole left: nothing verified the click
 point was actually visible. A covered window keeps its geometry,
@@ -614,7 +619,7 @@ stacking unreadable / game absent from the list / check uses the
 final click point (both directions) / name unreadable falls back
 to the window id, plus parsing unit tests for the stacking list,
 current desktop, and window visibility.
-## 51b520c — Fix: the hunt must find the RENAMED window, or clicks never retry (2026-11-30)
+## 07fbd9a — Fix: the hunt must find the RENAMED window, or clicks never retry (2026-11-30)
 
 The geometric click's first miss logged "retrying (click 1 of 3)"
 and then nothing — no second attempt, ever. Root cause: the hunt
@@ -638,7 +643,7 @@ including the renamed name cannot steal another account's window.
 Four tests: unrenamed matches, own renamed matches, other accounts
 rejected (including the "alt" / "alt34" prefix traps), name escaped.
 
-## 809b16a — Fix unreadable text under the forced-light theme (2026-12-01)
+## 6bfd687 — Fix unreadable text under the forced-light theme (2026-12-01)
 
 Jerry, on CachyOS with View → Theme → Light: the menu bar text was
 white and unreadable, same for the "Accounts" title, and the Filter
@@ -678,7 +683,7 @@ Jerry's dark desktop is white, on top of the forced-light background.
   that every `$variable` in the template is supplied by
   `stylesheet()`. 98 tests pass, ruff clean.
 
-## 6923712 — Single-instance guard: second copy refuses to start (2026-12-01)
+## 47581b7 — Single-instance guard: second copy refuses to start (2026-12-01)
 
 The GUI launcher now takes a non-blocking exclusive `fcntl.flock` on
 `launcher.lock` in the runtime dir (`GW2_ALT_RUNTIME_DIR`, default
@@ -702,7 +707,7 @@ guard is best-effort, and the launcher needs that dir writable for
 its core work anyway. No attempt is made to raise or activate the
 already-running window.
 
-## 0b43804 — Reflow the menu bar; View → Theme (System / Light / Dark) (2026-12-01)
+## 80edbd5 — Reflow the menu bar; View → Theme (System / Light / Dark) (2026-12-01)
 
 The menu bar now follows Jerry's structure — Accounts, Layout,
 Settings, View — with every old item moved, none dropped:
@@ -740,7 +745,7 @@ branch on light/dark as before. The scheme vocabulary
 `constants.py`, so config.py and the tests use it without importing
 Qt. README updated (new menu names, Theme bullet).
 
-## c3293a0 — Geometric LOG IN click: fixed offset in the 1120x976 login window, no screenshot (2026-12-01)
+## 3e9d1a1 — Geometric LOG IN click: fixed offset in the 1120x976 login window, no screenshot (2026-12-01)
 
 The login window is always fixed-size 1120x976 (min == max) and the
 login form has not changed in a decade, so the click is just window
@@ -797,7 +802,7 @@ multi-account launch.
   Behind `GW2_AUTO_CLICK_LOGIN` (default off). 81 tests pass, ruff
   clean.
 
-## 87b9c5f — Refactored GUI design: theme, filter, sidebar, Settings cards (2026-12-01)
+## 0d33461 — Refactored GUI design: theme, filter, sidebar, Settings cards (2026-12-01)
 
 Jerry's refactored design for the main window and Settings dialog,
 folded in as-is (files supplied by him). New module
@@ -857,7 +862,7 @@ native arrows and indicators.
   (no Qt EGL libs), so the new layout still needs one look on
   CachyOS.
 
-## f5e0bd4 — Identify the game window by process cmdline, not size; hunt for the life of the game (2026-12-01)
+## 73f8c65 — Identify the game window by process cmdline, not size; hunt for the life of the game (2026-12-01)
 
 Root cause, confirmed live by Jerry: the login window itself is
 fixed-size — `xprop` reports minimum 1120x976 AND maximum 1120x976 —
@@ -895,7 +900,7 @@ skipped it, with nothing in the log to show for it.
 - Tests: new `tests/test_supervisor.py` (cmdline parsing on fake
   bytes, match / case-insensitive match / patcher / unreadable) — 55 tests pass, ruff clean.
 
-## 7e0f58c — Compact Last Launched column to relative time only (2026-12-01)
+## 874495c — Compact Last Launched column to relative time only (2026-12-01)
 
 The three columns still filled ~50% of the screen after the layout
 fixes, and the width was content width: every Last Launched cell
@@ -927,7 +932,7 @@ Name (header-dominated). Measured with DejaVu Sans 13 px, before
   text, plus a test that the cell contains no parenthesis and one
   for the absolute stamp format. README Last Launched line updated.
 
-## 76ef6f2 — Layout scaling fixes: cap actions panel, buffer auto-sized columns, draggable splitter (2026-12-01)
+## aadb3b8 — Layout scaling fixes: cap actions panel, buffer auto-sized columns, draggable splitter (2026-12-01)
 
 Three window-scaling complaints from Jerry running the merged main
 on CachyOS, all in `gui/main_window.py`:
@@ -963,7 +968,7 @@ on CachyOS, all in `gui/main_window.py`:
   stops at on that side; initial split is [800, 240].
 - 45 tests pass, ruff clean.
 
-## fb02e0f — Login-click follow-ups: supervisor lines to per-account log, auto-sized columns (2026-12-01)
+## aa6d582 — Login-click follow-ups: supervisor lines to per-account log, auto-sized columns (2026-12-01)
 
 Two small fixes, landed ahead of the auto-click feature:
 
@@ -982,7 +987,7 @@ Two small fixes, landed ahead of the auto-click feature:
   column.)
 - 45 tests pass, ruff clean.
 
-## 592e4d9 — Remove Delay (s) field from the UI; delay comes from config only (2026-12-01)
+## 021ea9e — Remove Delay (s) field from the UI; delay comes from config only (2026-12-01)
 
 - The Launch-panel Delay (s) field is gone: it was only a per-batch
   override of `GW2_LAUNCH_DELAY`, and the delay now comes from
@@ -1003,7 +1008,7 @@ Two small fixes, landed ahead of the auto-click feature:
   `GW2_LAUNCH_DELAY` (custom value, 5.0 default, negative clamped
   to 0, garbage falls back to 5.0). 45 tests pass, ruff clean.
 
-## c16d89c — README: uv is recommended, not the only way to run; drop old-code language (2026-11-30)
+## 1fbae5b — README: uv is recommended, not the only way to run; drop old-code language (2026-11-30)
 
 - uv is the recommended path, but any Python 3.11+ environment with
   PySide6 works (`pip install -e .`, then `gw2-alt-gui` or
@@ -1011,7 +1016,7 @@ Two small fixes, landed ahead of the auto-click feature:
   the notes about the old script / Tkinter fallback; same cleanup in
   the CHANGES.md UV-refactor section below. No code change.
 
-## 3697bf9 — Fix Settings booleans: unchecking a checkbox now records a change (2026-12-01)
+## e679048 — Fix Settings booleans: unchecking a checkbox now records a change (2026-12-01)
 
 - `format_option_value()` formatted every bool as `"1"` because the
   dialog passes plain values as the strings `"1"`/`"0"` and `"0"` is
@@ -1024,7 +1029,7 @@ Two small fixes, landed ahead of the auto-click feature:
 - This fixes the issue the refactor entry below used to list as a
   known latent issue "deliberately not fixed here".
 
-## 1019d5a — Verify UV refactor: no-Tkinter regression test, README xprop + Tk note (2026-12-01)
+## a10fb8c — Verify UV refactor: no-Tkinter regression test, README xprop + Tk note (2026-12-01)
 
 - Adds the `test_no_tkinter_references` test the refactor brief
   required (it was missing: 41 tests, none of them grep-level).
@@ -1045,7 +1050,7 @@ Two small fixes, landed ahead of the auto-click feature:
   `src/` or README (one deliberate capital-T "Tkinter" in the README
   removal note).
 
-## 0c2c19d — Refactor gw2-alt-gui into a uv project with modules; drop Tkinter fallback (2026-12-01)
+## c365738 — Refactor gw2-alt-gui into a uv project with modules; drop Tkinter fallback (2026-12-01)
 
 Single 3,166-line `gw2-alt-gui.py` becomes the `gw2_alt_gui` package
 under `src/`, with declarative `pyproject.toml` + `uv.lock` and a
@@ -1127,7 +1132,7 @@ everything the launcher does does not.
 - `settings.json` filename and `config.sh` format unchanged, so
   Jerry's existing placement data and config keep working.
 
-## 88fdc5e — Fork gw2-alt-gui: safety fixes, queued launching, placement, last-launched, redesigned UI, config-first settings (2026-11-30)
+## 46cca28 — Fork gw2-alt-gui: safety fixes, queued launching, placement, last-launched, redesigned UI, config-first settings (2026-11-30)
 
 One squashed commit of all fork work on top of upstream `d286f79`
 (nunya83/gw2-alt-gui). Built 2026-11-25 from nunya83/gw2-alt-gui @
